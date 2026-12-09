@@ -1,0 +1,7 @@
+.env
+.env.*
+runs/
+.venv/
+node_modules/
+*.log
+.git/
