@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>HOAIntel · packet review</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">HOAIntel<span>packet review</span></div>
+      <div class="counts" id="counts"></div>
+    </header>
+
+    <main class="layout">
+      <aside class="rail">
+        <div class="rail-head">Documents</div>
+        <ol id="rail" class="rail-list"></ol>
+
+        <div class="rail-head split">Deep review</div>
+        <div id="deep" class="deep"></div>
+      </aside>
+
+      <section class="stage">
+        <div id="drop" class="drop">
+          <h1>Drop the disclosure packet here</h1>
+          <p>
+            One to eight PDFs. Each document is read on its own and its card appears as soon as it is done,
+            so you have something to read while the full review is written.
+          </p>
+          <button class="primary" id="choose">Choose PDFs</button>
+          <input id="files" type="file" accept="application/pdf" multiple hidden />
+          <p class="fine">Runs on this machine only. Nothing is uploaded anywhere except the model calls.</p>
+        </div>
+
+        <div id="cards" class="cards" hidden></div>
+
+        <div id="actions" class="actions" hidden>
+          <a class="primary" id="download" href="#" download>Download the 10-page report</a>
+          <form id="email" class="email">
+            <input id="to" type="email" placeholder="you@example.com" required />
+            <button type="submit">Email a copy</button>
+          </form>
+          <p class="fine" id="email-note"></p>
+        </div>
+
+        <p class="disclaimer">
+          This reads what the documents say and cannot inspect the property. It is not legal advice.
+        </p>
+      </section>
+
+      <aside class="viewer" id="viewer">
+        <div class="viewer-head">
+          <span id="viewer-label">Page</span>
+          <a id="viewer-open" target="_blank" rel="noopener" hidden>Open full size</a>
+        </div>
+        <div class="viewer-body" id="viewer-body">
+          <p class="fine">Click any point, flagged or routine, to see where it appears in the PDF you uploaded.</p>
+        </div>
+      </aside>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
