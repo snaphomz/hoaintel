@@ -30,6 +30,7 @@
   "homepage": "https://github.com/snaphomz/hoaintel#readme",
   "private": "true",
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1188.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

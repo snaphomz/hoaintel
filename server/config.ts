@@ -92,6 +92,8 @@ export const config = {
   promptsDir: join(ROOT, "prompts"),
   exportDir: join(ROOT, "export"),
   runsDir: process.env.HOAINTEL_RUNS_DIR ? resolve(process.env.HOAINTEL_RUNS_DIR) : join(ROOT, "runs"),
+  /** The S3 bucket holding job state. Only read by the deployed paths; unset locally. */
+  s3Bucket: process.env.S3_BUCKET ?? "hoaintel",
 
   maxFile: 12 * 1024 * 1024,
   maxFiles: 8,

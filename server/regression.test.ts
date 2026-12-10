@@ -6,6 +6,17 @@ import type { IncomingMessage } from "node:http";
 import { accessPolicy } from "./access.js";
 import { documentPages, formatCoverage, packetCoverage, pageCoverage } from "./coverage.js";
 import { classify } from "./extract.js";
+import {
+  acquireLease,
+  createState,
+  markCompleted,
+  readCard,
+  readState,
+  shouldProcess,
+  updateState,
+  writeCard,
+} from "./job-state.js";
+import { Conflict, MemoryStore } from "./store.js";
 import { KeyScanner, citationStatus, firstJsonObject, verify } from "./deep.js";
 import { normalizePoint, PointScanner } from "./quick.js";
 import { lineRects, locateQuote } from "./snippet.js";
@@ -86,6 +97,73 @@ test("a mixed document sends no page images unless asked", () => {
     [1, 3],
     "the two sparse pages, in page order",
   );
+});
+
+test("a job is created once, and a duplicate create is refused", async () => {
+  const store = new MemoryStore();
+  await createState(store, "job-1", "u1");
+  await assert.rejects(() => createState(store, "job-1", "u1"), Conflict, "the second create is refused");
+  const found = await readState(store, "u1", "job-1");
+  assert.equal(found?.state.status, "uploading");
+  assert.deepEqual(found?.state.completed, []);
+});
+
+test("an update whose ETag went stale is refused, not merged", async () => {
+  const store = new MemoryStore();
+  await createState(store, "job-1", "u1");
+  const stale = await readState(store, "u1", "job-1");
+  await updateState(store, "u1", "job-1", (state) => ({ ...state, status: "queued" }));
+
+  // A writer holding the old ETag must not win.
+  await assert.rejects(
+    () => store.put("u1/jobs/job-1/status.json", { ...stale!.state, status: "failed" }, { ifMatch: stale!.etag }),
+    Conflict,
+  );
+  const now = await readState(store, "u1", "job-1");
+  assert.equal(now?.state.status, "queued", "the refused write did not land");
+});
+
+test("only one writer holds the lease, and an expired one can be adopted", async () => {
+  const store = new MemoryStore();
+  await createState(store, "job-1", "u1", 1_000);
+
+  const first = await acquireLease(store, "u1", "job-1", 1_000);
+  assert.ok(first, "the first writer takes it");
+  assert.equal(await acquireLease(store, "u1", "job-1", 2_000), null, "a live lease refuses a second writer");
+
+  // 90 s later the first writer is presumed dead.
+  const adopted = await acquireLease(store, "u1", "job-1", 1_000 + 90_001);
+  assert.ok(adopted, "an expired lease is adoptable");
+  assert.equal(await first!.renew(), false, "the displaced writer learns it lost");
+
+  await adopted!.release();
+  const after = await readState(store, "u1", "job-1");
+  assert.equal(after?.state.leaseId, undefined, "release clears the lease");
+});
+
+test("a finished card is skipped and a failed one is retried", async () => {
+  const store = new MemoryStore();
+  await createState(store, "job-1", "u1");
+
+  assert.equal(await shouldProcess(store, "u1", "job-1", 0), true, "no card yet");
+  await writeCard(store, "u1", "job-1", { index: 0, status: "ready", payload: { points: [] } });
+  assert.equal(await shouldProcess(store, "u1", "job-1", 0), false, "a ready card is a checkpoint");
+
+  await writeCard(store, "u1", "job-1", { index: 1, status: "error", payload: { message: "429" } });
+  assert.equal(await shouldProcess(store, "u1", "job-1", 1), true, "a failed card is retried");
+
+  // A card is written once: a retry cannot rewrite what was published.
+  await writeCard(store, "u1", "job-1", { index: 0, status: "error", payload: { message: "late" } });
+  assert.equal((await readCard(store, "u1", "job-1", 0))?.status, "ready");
+});
+
+test("completed documents are recorded once each, in order", async () => {
+  const store = new MemoryStore();
+  await createState(store, "job-1", "u1");
+  await markCompleted(store, "u1", "job-1", 2);
+  await markCompleted(store, "u1", "job-1", 0);
+  await markCompleted(store, "u1", "job-1", 2);
+  assert.deepEqual((await readState(store, "u1", "job-1"))?.state.completed, [0, 2]);
 });
 
 test("citation status distinguishes a match, a miss, an image and a short quote", () => {
