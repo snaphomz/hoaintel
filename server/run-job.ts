@@ -13,6 +13,7 @@ import {
   readCard,
   readState,
   shouldProcess,
+  writeExtracted,
   markerKey,
 } from "./job-state.js";
 import type { ObjectStore } from "./store.js";
@@ -163,6 +164,9 @@ export async function runJob(options: RunJobOptions): Promise<RunJobResult> {
 /** One document, with its card written by the emitter and its input removed afterwards. */
 async function processDocument(options: RunJobOptions, job: Job, file: JobFile): Promise<void> {
   await processOne(job, file);
+  // The page text is durable before any model is paid for, which is why a failed quick pass still
+  // feeds the review.
+  await writeExtracted(options.store, options.userId, options.jobId, file.index, file.document?.pages ?? []);
   if (file.status === "ready" && file.result) {
     await options.emitter.card(file.index, {
       result: file.result,
