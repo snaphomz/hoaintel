@@ -12,7 +12,7 @@ import { citationStatus, runDeep, verify } from "./deep.js";
 import { classify, extractPageTexts, pdfInfo } from "./extract.js";
 import { renderBuyerPdf, writeRunDirectory } from "./exporter.js";
 import { runQuick } from "./quick.js";
-import { round, safeName, sseFrame } from "./util.js";
+import { round, safeName, sseFrame, withRetry } from "./util.js";
 import type {
   DeepState,
   DocStatus,
@@ -175,7 +175,7 @@ export function failDocument(job: Job, file: JobFile, message: string): void {
   });
 }
 
-async function processOne(job: Job, file: JobFile): Promise<void> {
+export async function processOne(job: Job, file: JobFile): Promise<void> {
   const started = performance.now();
   const signal = AbortSignal.timeout(config.docTimeoutMs);
   let quickStarted = false;
@@ -261,7 +261,7 @@ async function processOne(job: Job, file: JobFile): Promise<void> {
   }
 }
 
-async function pump(job: Job): Promise<void> {
+export async function pump(job: Job): Promise<void> {
   if (job.pumping) return;
   job.pumping = true;
   try {
@@ -305,7 +305,7 @@ export async function startDeep(job: Job): Promise<void> {
   const quickResults = job.files.map((file) => ({ name: file.name, result: file.result }));
 
   try {
-    const { report, usage } = await runDeep({
+    const { report, usage } = await withRetry(async () => runDeep({
       apiKey: key,
       model: config.deepModel,
       documents,
@@ -315,7 +315,7 @@ export async function startDeep(job: Job): Promise<void> {
         job.sections.push(section);
         job.emitter.section(section);
       },
-    });
+    }), { attempts: 3 });
     const citations = verify(report, documents);
 
     job.deep = {

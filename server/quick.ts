@@ -6,7 +6,7 @@ import { config } from "./config.js";
 import { VISION_CONCURRENCY } from "./constants.js";
 import { markPages, renderPagePng } from "./extract.js";
 import { postJson } from "./http.js";
-import { mapBounded, truncateMiddle } from "./util.js";
+import { mapBounded, truncateMiddle, withRetry } from "./util.js";
 import type { ExtractedPage, Figure, PageSource, PageText, Point, QuickResult, Severity, Usage } from "./types.js";
 
 const CATEGORIES = new Set(["money", "reserves", "condition", "insurance", "use", "governance", "exposure"]);
@@ -71,6 +71,14 @@ export interface ScannedPoint {
 export class PointScanner {
   buffer = "";
   emitted = 0;
+  /** Where the `]` that closed the points array sits in `buffer`, once it has closed. */
+  arrayEnd: number | null = null;
+
+  reset(): void {
+    this.buffer = "";
+    this.emitted = 0;
+    this.arrayEnd = null;
+  }
 
   push(chunk: string): ScannedPoint[] {
     this.buffer += chunk;
@@ -120,10 +128,26 @@ export class PointScanner {
           objectStart = -1;
         }
       } else if (char === "]" && depth === 0) {
+        this.arrayEnd = position;
         break;
       }
     }
     return found;
+  }
+}
+
+/**
+ * Parse a response cut off after its points array closed. Everything a card needs — title, type,
+ * coverage, page_texts — has already arrived by the time the `]` appears, so the card is whole.
+ */
+export function salvageCut(text: string, arrayEnd: number | null): Record<string, unknown> | null {
+  if (arrayEnd === null || arrayEnd < 0 || arrayEnd >= text.length) return null;
+  const prefix = text.slice(0, arrayEnd + 1).replace(/^```(?:json)?\s*/, "");
+  try {
+    const parsed: unknown = JSON.parse(`${prefix}}`);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -136,7 +160,7 @@ interface StreamOptions {
   signal?: AbortSignal;
 }
 
-async function postStream({ apiKey, useGateway, payload, onDelta, onUsage, signal }: StreamOptions): Promise<void> {
+async function postStream({ apiKey, useGateway, payload, onDelta, onUsage, signal }: StreamOptions): Promise<string | undefined> {
   const response = await postJson(
     `${config.openaiBase}/chat/completions`,
     {
@@ -184,19 +208,7 @@ async function postStream({ apiKey, useGateway, payload, onDelta, onUsage, signa
       if (event.usage) onUsage?.(event.usage as { prompt_tokens?: number; completion_tokens?: number });
     }
   }
-  if (finish !== "stop") throw new Error("The quick review did not complete");
-}
-
-async function withRetry<T>(operation: () => Promise<T>, signal?: AbortSignal, attempts = 3): Promise<T> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await operation();
-    } catch (error) {
-      const retryable = (error as { retryable?: boolean }).retryable === true;
-      if (signal?.aborted || !retryable || attempt >= attempts) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** (attempt - 1)));
-    }
-  }
+  return finish;
 }
 
 export interface QuickPlan {
@@ -213,7 +225,8 @@ export interface QuickOptions {
   file: { index: number; name: string; path: string };
   plan: QuickPlan;
   onStage: (event: { status: "analyzing" | "vision"; detail?: string }) => void;
-  onPoint: (point: Point, index: number) => void;
+  /** Optional: only an SSE reader wants each point the moment it closes. The worker does not. */
+  onPoint?: (point: Point, index: number) => void;
   signal?: AbortSignal;
 }
 
@@ -285,8 +298,7 @@ export async function runQuick({
 
   await withRetry(async () => {
     full = "";
-    scanner.buffer = "";
-    scanner.emitted = 0;
+    scanner.reset();
     await postStream({
       apiKey,
       useGateway,
@@ -295,7 +307,7 @@ export async function runQuick({
       onDelta: (delta) => {
         full += delta;
         if (!signal?.aborted) {
-          for (const { index, point } of scanner.push(delta)) onPoint(point, index);
+          for (const { index, point } of scanner.push(delta)) onPoint?.(point, index);
         }
       },
       onUsage: (reported) => {
@@ -303,17 +315,21 @@ export async function runQuick({
         usage.output = reported.completion_tokens ?? usage.output;
       },
     });
-  }, signal);
+  }, { signal });
 
-  let parsed: Record<string, unknown>;
+  // `points` is the last member of the schema, so a response whose array closed is complete even
+  // when the closing brace never arrived. That bracket is the only durable product the scanner has
+  // under the worker, where there is no socket to feed.
+  if (scanner.arrayEnd === null) throw new Error("The quick review did not complete");
+
+  let parsed: Record<string, unknown> | null = null;
   try {
     parsed = JSON.parse(full.trim().replace(/^```(?:json)?\s*|\s*```$/g, "")) as Record<string, unknown>;
   } catch {
-    throw new Error("The quick pass did not return valid JSON");
+    parsed = salvageCut(full, scanner.arrayEnd);
   }
-  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.points)) {
-    throw new Error("The quick pass returned no points array");
-  }
+  if (!parsed) throw new Error("The quick pass did not return valid JSON");
+  if (!Array.isArray(parsed.points)) throw new Error("The quick pass returned no points array");
 
   const points = (parsed.points as unknown[]).map(normalizePoint).filter((point): point is Point => point !== null);
 

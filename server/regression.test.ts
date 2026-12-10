@@ -17,10 +17,13 @@ import {
   writeCard,
 } from "./job-state.js";
 import { Conflict, MemoryStore } from "./store.js";
+import { S3Emitter, reviewKey } from "./s3-emitter.js";
+import { shouldSkip } from "./lambda-worker.js";
+import type { JobState } from "./job-state.js";
 import { KeyScanner, citationStatus, firstJsonObject, verify } from "./deep.js";
-import { normalizePoint, PointScanner } from "./quick.js";
+import { normalizePoint, PointScanner, salvageCut } from "./quick.js";
 import { lineRects, locateQuote } from "./snippet.js";
-import { mapBounded, safeName, truncateMiddle } from "./util.js";
+import { mapBounded, safeName, truncateMiddle, withRetry } from "./util.js";
 import type { DocumentSource, PageSource, ReviewReport } from "./types.js";
 
 const request = (headers: Record<string, string>): IncomingMessage =>
@@ -164,6 +167,47 @@ test("completed documents are recorded once each, in order", async () => {
   await markCompleted(store, "u1", "job-1", 0);
   await markCompleted(store, "u1", "job-1", 2);
   assert.deepEqual((await readState(store, "u1", "job-1"))?.state.completed, [0, 2]);
+});
+
+test("a response cut off after its points array is salvaged into a whole card", () => {
+  // The model stopped after the array closed: only the final brace is missing.
+  const text = '{"title":"Budget","document_type":"budget","coverage":{"note":""},"page_texts":[],"points":[{"title":"Dues","summary":"$485 monthly."}]';
+  const scanner = new PointScanner();
+  const emitted = scanner.push(text);
+
+  assert.equal(emitted.length, 1, "the closed point still arrives");
+  assert.equal(typeof scanner.arrayEnd, "number", "the array's closing bracket is recorded");
+
+  const parsed = salvageCut(text, scanner.arrayEnd);
+  assert.equal(parsed?.title, "Budget", "everything before the array survives");
+  assert.equal((parsed?.points as unknown[]).length, 1);
+});
+
+test("a response cut off inside the array is not salvaged", () => {
+  const text = '{"title":"Budget","points":[{"title":"Dues","summary":"$485 monthly."}';
+  const scanner = new PointScanner();
+  scanner.push(text);
+  assert.equal(scanner.arrayEnd, null, "no closing bracket, so no card");
+  assert.equal(salvageCut(text, scanner.arrayEnd), null);
+});
+
+test("the retry helper retries only what is marked retryable", async () => {
+  let calls = 0;
+  const flaky = async (): Promise<string> => {
+    calls++;
+    if (calls < 3) throw Object.assign(new Error("429"), { retryable: true });
+    return "ok";
+  };
+  assert.equal(await withRetry(flaky), "ok");
+  assert.equal(calls, 3);
+
+  let permanent = 0;
+  const fatal = async (): Promise<string> => {
+    permanent++;
+    throw new Error("400");
+  };
+  await assert.rejects(() => withRetry(fatal), /400/);
+  assert.equal(permanent, 1, "a non-retryable failure is raised at once");
 });
 
 test("citation status distinguishes a match, a miss, an image and a short quote", () => {
@@ -323,4 +367,57 @@ test("helpers keep their contracts", async () => {
     return value * 2;
   });
   assert.deepEqual(order, [10, 2, 6]);
+});
+
+test("the S3 emitter checkpoints a card and reports the job as running", async () => {
+  const store = new MemoryStore();
+  await createState(store, "job-1", "u1");
+  const emitter = new S3Emitter(store, "u1", "job-1");
+
+  emitter.doc(0, "analyzing", "flagging what the document discloses");
+  emitter.card(0, { result: { points: [] }, coverage: { pages_total: 4, pages_read: 4 } });
+  await emitter.flush();
+
+  const card = await readCard(store, "u1", "job-1", 0);
+  assert.equal(card?.status, "ready", "the card is durable without another flush");
+
+  const state = await readState(store, "u1", "job-1");
+  assert.equal(state?.state.status, "running");
+  assert.match(String(state?.state.stage), /analyzing/);
+  assert.deepEqual(state?.state.completed, [0], "a written card marks the document complete");
+});
+
+test("the S3 emitter writes the review and nothing per point", async () => {
+  const store = new MemoryStore();
+  await createState(store, "job-1", "u1");
+  const emitter = new S3Emitter(store, "u1", "job-1");
+
+  emitter.point(0, 0, { title: "x" } as never);
+  await emitter.flush();
+  assert.equal(await store.get("u1/jobs/job-1/cards/document-00.json"), null, "a point writes nothing");
+
+  emitter.reviewStarted();
+  emitter.section("findings");
+  await emitter.flush();
+  assert.match(String((await readState(store, "u1", "job-1"))?.state.stage), /reviewing: findings/);
+
+  emitter.review({ findings: [] });
+  await emitter.flush();
+  assert.deepEqual((await store.get<{ findings: unknown[] }>(reviewKey("u1", "job-1")))?.value.findings, []);
+});
+
+test("the guard treats a running job as in flight only while its lease is live", () => {
+  const base: JobState = { jobId: "j", userId: "u", createdAt: "", updatedAt: "", completed: [], status: "queued" };
+
+  assert.equal(shouldSkip(base, 1_000), null, "a queued job runs");
+  assert.equal(shouldSkip({ ...base, status: "ready" }, 1_000), "already ready");
+  assert.equal(shouldSkip({ ...base, status: "failed" }, 1_000), "already failed");
+  assert.equal(shouldSkip(null, 1_000), "no such job");
+
+  const live: JobState = { ...base, status: "running", leaseId: "x", leaseUntil: 2_000 };
+  assert.equal(shouldSkip(live, 1_000), "another writer holds the lease");
+
+  // The case that matters: a worker killed at the ceiling leaves `running` with an expired lease,
+  // and a retry must be allowed to adopt the job.
+  assert.equal(shouldSkip(live, 2_001), null, "an expired lease is adoptable");
 });

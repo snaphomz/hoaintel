@@ -38,6 +38,9 @@ export interface ObjectStore {
   /** Returns the new ETag. Throws Conflict when a precondition fails. */
   put(key: string, value: unknown, options?: PutOptions): Promise<string>;
   delete(key: string): Promise<void>;
+  /** Binary objects — the buyer PDF — are not JSON. */
+  putBytes(key: string, bytes: Uint8Array, contentType: string): Promise<string>;
+  getBytes(key: string): Promise<Uint8Array | null>;
   list(prefix: string): Promise<{ key: string; etag: string }[]>;
 }
 
@@ -105,6 +108,24 @@ export class S3Store implements ObjectStore {
     await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
   }
 
+  async putBytes(key: string, bytes: Uint8Array, contentType: string): Promise<string> {
+    const result = await this.client.send(
+      new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: bytes, ContentType: contentType }),
+    );
+    return result.ETag ?? "";
+  }
+
+  async getBytes(key: string): Promise<Uint8Array | null> {
+    try {
+      const result = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
+      const bytes = await result.Body?.transformToByteArray();
+      return bytes ?? null;
+    } catch (error) {
+      if ((error as { name?: string }).name === "NoSuchKey") return null;
+      throw error;
+    }
+  }
+
   async list(prefix: string): Promise<{ key: string; etag: string }[]> {
     const found: { key: string; etag: string }[] = [];
     let token: string | undefined;
@@ -129,6 +150,7 @@ export class S3Store implements ObjectStore {
  */
 export class MemoryStore implements ObjectStore {
   private objects = new Map<string, { value: unknown; etag: string }>();
+  private bytes = new Map<string, Uint8Array>();
   private counter = 0;
 
   async get<T>(key: string): Promise<Stored<T> | null> {
@@ -149,6 +171,16 @@ export class MemoryStore implements ObjectStore {
 
   async delete(key: string): Promise<void> {
     this.objects.delete(key);
+    this.bytes.delete(key);
+  }
+
+  async putBytes(key: string, value: Uint8Array): Promise<string> {
+    this.bytes.set(key, value.slice());
+    return `"b${++this.counter}"`;
+  }
+
+  async getBytes(key: string): Promise<Uint8Array | null> {
+    return this.bytes.get(key)?.slice() ?? null;
   }
 
   async list(prefix: string): Promise<{ key: string; etag: string }[]> {
