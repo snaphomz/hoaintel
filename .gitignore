@@ -1,4 +1,5 @@
 node_modules/
+dist/
 .env
 .env.local
 runs/
@@ -7,3 +8,5 @@ runs/
 .DS_Store
 
 # container
+__pycache__/
+*.pyc

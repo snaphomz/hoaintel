@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "hoaintel-demo",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["/home/no-good-coder08/work/HOAintel/stream-demo/dist/server/index.js"],
+      "port": 8099
+    }
+  ]
+}
