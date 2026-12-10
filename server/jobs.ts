@@ -4,6 +4,7 @@ import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
+import type { Emitter } from "./emitter.js";
 
 import { config, apiKeys, deepKey } from "./config.js";
 import { documentPages, packetCoverage, pageCoverage } from "./coverage.js";
@@ -48,7 +49,7 @@ export interface Job {
   retries: number;
   sealed: boolean;
   pumping: boolean;
-  clients: Set<ServerResponse>;
+  emitter: Emitter;
   sections: string[];
   deep: DeepState;
   files: JobFile[];
@@ -74,25 +75,6 @@ export function claimPageRead(): boolean {
 
 export function releasePageRead(): void {
   pageReads--;
-}
-
-// ------------------------------------------------------------------- events
-
-/** Frames are buffered by Node; only a client this far behind is genuinely dead. */
-const MAX_BUFFERED_BYTES = 32 * 1024 * 1024;
-
-export function emit(job: Job, event: string, data: unknown): void {
-  const frame = sseFrame(event, data);
-  for (const client of job.clients) {
-    try {
-      // Writing through backpressure matters: `deep:ready` is one large frame, and
-      // destroying a client that has not drained it yet loses the whole review.
-      client.write(frame);
-      if (client.writableLength > MAX_BUFFERED_BYTES) client.destroy();
-    } catch {
-      job.clients.delete(client);
-    }
-  }
 }
 
 export interface PublicFile {
@@ -174,7 +156,7 @@ export function snapshot(job: Job, res: ServerResponse): void {
 function setStatus(job: Job, file: JobFile, status: DocStatus, detail?: string): void {
   file.status = status;
   file.detail = detail;
-  emit(job, "doc", { index: file.index, status, detail });
+  job.emitter.doc(file.index, status, detail);
 }
 
 function storeDocument(file: JobFile, pages: ReturnType<typeof documentPages>): void {
@@ -185,7 +167,7 @@ function storeDocument(file: JobFile, pages: ReturnType<typeof documentPages>): 
 export function failDocument(job: Job, file: JobFile, message: string): void {
   file.status = "error";
   file.error = message;
-  emit(job, "doc:error", {
+  job.emitter.docFailed({
     index: file.index,
     message,
     coverage: file.coverage,
@@ -234,7 +216,7 @@ async function processOne(job: Job, file: JobFile): Promise<void> {
         quickStarted = true;
         setStatus(job, file, status, detail);
       },
-      onPoint: (point, index) => emit(job, "doc:point", { index: file.index, pointIndex: index, point }),
+      onPoint: (point, index) => job.emitter.point(file.index, index, point),
     });
     signal.throwIfAborted();
 
@@ -263,8 +245,7 @@ async function processOne(job: Job, file: JobFile): Promise<void> {
     file.usage = usage;
     file.timings = { totalMs: round(performance.now() - started) };
     setStatus(job, file, "ready", "");
-    emit(job, "doc:ready", {
-      index: file.index,
+    job.emitter.card(file.index, {
       result,
       timings: file.timings,
       coverage: file.coverage,
@@ -313,13 +294,13 @@ export async function startDeep(job: Job): Promise<void> {
       ? "No API key is configured for the deep-review provider."
       : "No document could be read.";
     job.deep = { status: "error", error: message, coverage };
-    emit(job, "deep:error", { message, coverage });
+    job.emitter.reviewFailed({ message, coverage });
     return;
   }
 
   job.deep = { status: "running" };
   job.sections = [];
-  emit(job, "deep", { status: "started" });
+  job.emitter.reviewStarted();
   const started = performance.now();
   const quickResults = job.files.map((file) => ({ name: file.name, result: file.result }));
 
@@ -332,7 +313,7 @@ export async function startDeep(job: Job): Promise<void> {
       coverage,
       onSection: (section) => {
         job.sections.push(section);
-        emit(job, "deep:section", { section });
+        job.emitter.section(section);
       },
     });
     const citations = verify(report, documents);
@@ -346,19 +327,19 @@ export async function startDeep(job: Job): Promise<void> {
       ms: round(performance.now() - started),
       export: { status: "rendering" },
     };
-    emit(job, "deep:ready", deepPayload(job.deep));
+    job.emitter.review(deepPayload(job.deep));
     await render(job);
   } catch {
     const message = "The packet review could not be completed. You can retry it.";
     job.deep = { status: "error", error: message, coverage };
-    emit(job, "deep:error", { message, coverage });
+    job.emitter.reviewFailed({ message, coverage });
   }
 }
 
 export async function render(job: Job): Promise<void> {
   const review = job.deep;
   review.export = { status: "rendering" };
-  emit(job, "export", exportPayload(job));
+  job.emitter.exportState(exportPayload(job));
 
   const attempt = join(job.directory, "exports", randomUUID());
   const output = join(attempt, "report.pdf");
@@ -377,8 +358,8 @@ export async function render(job: Job): Promise<void> {
     await rm(attempt, { recursive: true, force: true }).catch(() => {});
     review.export = { status: "error", error: "The review is ready, but the PDF could not be rendered." };
   }
-  emit(job, "export", exportPayload(job));
-  if (review.export.status === "ready") emit(job, "done", exportPayload(job));
+  job.emitter.exportState(exportPayload(job));
+  if (review.export.status === "ready") job.emitter.done(exportPayload(job));
 }
 
 export function schedulePump(job: Job): void {
@@ -388,7 +369,7 @@ export function schedulePump(job: Job): void {
     const message = "The job could not be processed.";
     const coverage: PacketCoverage = packetCoverage(job.files);
     job.deep = { status: "error", error: message, coverage };
-    emit(job, "deep:error", { message, coverage });
+    job.emitter.reviewFailed({ message, coverage });
   });
 }
 
@@ -407,9 +388,7 @@ export async function expireRuns(): Promise<void> {
   const now = Date.now();
   for (const job of jobs.values()) {
     if (job.pumping || job.inFlight || (job.active && job.sealed) || job.expiresAt > now) continue;
-    for (const client of job.clients) {
-      client.end(sseFrame("expired", {}));
-    }
+    job.emitter.expired();
     jobs.delete(job.id);
     await rm(job.directory, { recursive: true, force: true }).catch(() => {});
   }
