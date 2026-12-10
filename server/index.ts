@@ -4,8 +4,9 @@ import { createReadStream } from "node:fs";
 import { mkdir, readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
 
-import { accessPolicy } from "./access.js";
+import { accessPolicy, type AccessPolicy } from "./access.js";
 import { apiKeys, config } from "./config.js";
 import { deliver, validAddress } from "./email.js";
 import {
@@ -14,6 +15,7 @@ import {
   createJobDirectory,
   emit,
   expireRuns,
+  failDocument,
   finishJob,
   jobs,
   publicFile,
@@ -27,8 +29,6 @@ import {
   type JobFile,
 } from "./jobs.js";
 import { pageSvg, renderWholePage } from "./snippet.js";
-
-const policy = accessPolicy(config.host);
 
 // ---------------------------------------------------------------- transport
 
@@ -107,7 +107,13 @@ async function servePage(
   }
 }
 
-async function handle(req: IncomingMessage, res: ServerResponse, url: URL, owner: string): Promise<void> {
+async function handle(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  owner: string,
+  policy: AccessPolicy,
+): Promise<void> {
   const { pathname } = url;
 
   if (req.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
@@ -197,8 +203,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, url: URL, owner
     try {
       const bytes = await readBody(req, file.size);
       if (bytes.length !== file.size || bytes.length < 5 || bytes.subarray(0, 5).toString("latin1") !== "%PDF-") {
-        file.status = "error";
-        file.error = "The upload did not match the declared PDF.";
+        failDocument(job, file, "The upload did not match the declared PDF.");
         return sendJson(res, 400, { error: file.error });
       }
       file.path = await writeUpload(job, file, bytes);
@@ -208,8 +213,11 @@ async function handle(req: IncomingMessage, res: ServerResponse, url: URL, owner
       return sendJson(res, 204, {});
     } catch (error) {
       const status = (error as { status?: number }).status ?? 500;
-      file.status = "error";
-      file.error = status === 413 ? "The upload is larger than declared." : "The upload did not complete.";
+      failDocument(
+        job,
+        file,
+        status === 413 ? "The upload is larger than declared." : "The upload did not complete.",
+      );
       return sendJson(res, status, { error: file.error });
     } finally {
       job.inFlight--;
@@ -311,7 +319,10 @@ async function handle(req: IncomingMessage, res: ServerResponse, url: URL, owner
       pageSvg({
         path: file.path as string,
         page: point.page as number,
-        quote: point.citation === "matched" && point.quote.length <= 300 ? point.quote : "",
+        // The highlight is a locator, not a claim: the fuzzy matcher finds the passage on the
+        // page even when the quotation check could not confirm the exact string, and the point
+        // itself says whether the source was confirmed.
+        quote: point.quote && point.quote.length <= 1200 ? point.quote : "",
         cacheDirectory: join(job.directory, "pages"),
       }),
     );
@@ -427,7 +438,9 @@ async function serveWeb(req: IncomingMessage, res: ServerResponse, url: URL): Pr
   return true;
 }
 
-const server = createServer((req, res) => {
+/** The request handler, without a socket. Exported so a test can drive it directly. */
+export function createHandler(policy: AccessPolicy): (req: IncomingMessage, res: ServerResponse) => void {
+  return (req, res) => {
   void (async () => {
     if (req.method === "GET" && req.url === "/health") return sendJson(res, 200, { ok: true });
 
@@ -446,7 +459,7 @@ const server = createServer((req, res) => {
     if (!owner) return sendJson(res, 401, { error: "Authentication required" });
 
     if (await serveWeb(req, res, url)) return;
-    await handle(req, res, url, owner);
+    await handle(req, res, url, owner, policy);
   })().catch((error: { headersSent?: boolean; status?: number; message?: string } & Error) => {
     if (res.headersSent) {
       res.destroy();
@@ -456,38 +469,49 @@ const server = createServer((req, res) => {
     const status = error.status ?? 500;
     return sendJson(res, status, { error: status === 500 ? "Internal error" : error.message });
   });
-});
+  };
+}
 
-setInterval(() => {
-  for (const job of jobs.values()) {
-    for (const client of job.clients) {
-      try {
-        client.write(": ping\n\n");
-      } catch {
-        job.clients.delete(client);
+// ---------------------------------------------------------------- lifecycle
+
+const isMain =
+  Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1] as string).href;
+
+if (isMain) {
+  const policy = accessPolicy(config.host);
+  const server = createServer(createHandler(policy));
+
+  setInterval(() => {
+    for (const job of jobs.values()) {
+      for (const client of job.clients) {
+        try {
+          client.write(": ping\n\n");
+        } catch {
+          job.clients.delete(client);
+        }
       }
     }
-  }
-}, 15_000).unref();
+  }, 15_000).unref();
 
-setInterval(() => {
-  void expireRuns().catch(() => console.error("Could not expire stored jobs"));
-}, 60_000).unref();
+  setInterval(() => {
+    void expireRuns().catch(() => console.error("Could not expire stored jobs"));
+  }, 60_000).unref();
 
-await mkdir(config.runsDir, { recursive: true }).catch(() => {});
-await expireRuns();
+  await mkdir(config.runsDir, { recursive: true }).catch(() => {});
+  await expireRuns();
 
-server.listen(config.port, config.host, () => {
-  console.log(`HOAIntel demo http://${config.host}:${config.port}`);
-  console.log(`  quick pass   ${config.quickModel}`);
-  console.log(`  deep pass    ${config.deepModel}`);
-  console.log(`  access       ${policy.restricted ? "authenticated reverse proxy" : "local browser"}`);
-  console.log(`  provider     ${config.provider}`);
-  console.log(`  runs         ${config.runsDir}`);
-  if (config.useGateway) {
-    console.log(`  gateway key  ${process.env.FREEAIAPI_KEY ? "set" : "MISSING"}`);
-  } else {
-    console.log(`  openai key   ${apiKeys.openai() ? "set" : "MISSING"}`);
-    console.log(`  anthropic    ${apiKeys.anthropic() ? "set" : "MISSING"}`);
-  }
-});
+  server.listen(config.port, config.host, () => {
+    console.log(`HOAIntel demo http://${config.host}:${config.port}`);
+    console.log(`  quick pass   ${config.quickModel}`);
+    console.log(`  deep pass    ${config.deepModel}`);
+    console.log(`  access       ${policy.restricted ? "authenticated reverse proxy" : "local browser"}`);
+    console.log(`  provider     ${config.provider}`);
+    console.log(`  runs         ${config.runsDir}`);
+    if (config.useGateway) {
+      console.log(`  gateway key  ${process.env.FREEAIAPI_KEY ? "set" : "MISSING"}`);
+    } else {
+      console.log(`  openai key   ${apiKeys.openai() ? "set" : "MISSING"}`);
+      console.log(`  anthropic    ${apiKeys.anthropic() ? "set" : "MISSING"}`);
+    }
+  });
+}

@@ -74,6 +74,19 @@ export const config = {
   port,
   provider,
   useGateway,
+  // A test sets HOAINTEL_TEST_MODEL_BASE to point both providers at a local stub. The
+  // ambient ANTHROPIC_BASE_URL and OPENAI_BASE_URL are deliberately ignored, so a shell
+  // variable can never redirect a real run.
+  openaiBase: process.env.HOAINTEL_TEST_MODEL_BASE
+    ? `${process.env.HOAINTEL_TEST_MODEL_BASE}/v1`
+    : useGateway
+      ? "https://api.freeaiapikey.com/v1"
+      : "https://api.openai.com/v1",
+  anthropicBase: process.env.HOAINTEL_TEST_MODEL_BASE
+    ? `${process.env.HOAINTEL_TEST_MODEL_BASE}/v1`
+    : useGateway
+      ? "https://api.freeaiapikey.com/v1"
+      : "https://api.anthropic.com/v1",
 
   webDir: join(ROOT, "dist", "web"),
   promptsDir: join(ROOT, "prompts"),
@@ -90,7 +103,7 @@ export const config = {
   quickTimeoutMs: limit("QUICK_TIMEOUT_MS", 120_000),
   deepMaxChars: limit("DEEP_MAX_CHARS", 800_000),
   deepMaxTokens: limit("DEEP_MAX_TOKENS", 25_000),
-  deepTimeoutMs: limit("DEEP_TIMEOUT_MS", 360_000),
+  deepTimeoutMs: limit("DEEP_TIMEOUT_MS", 900_000, 60_000, 3_600_000),
   pageDpi: limit("PAGE_DPI", 140, 36, 600),
   pageViewDpi: limit("PAGE_VIEW_DPI", 120, 36, 600),
 

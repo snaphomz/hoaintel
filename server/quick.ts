@@ -138,9 +138,7 @@ interface StreamOptions {
 
 async function postStream({ apiKey, useGateway, payload, onDelta, onUsage, signal }: StreamOptions): Promise<void> {
   const response = await postJson(
-    useGateway
-      ? "https://api.freeaiapikey.com/v1/chat/completions"
-      : "https://api.openai.com/v1/chat/completions",
+    `${config.openaiBase}/chat/completions`,
     {
       headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
       body: JSON.stringify(payload),

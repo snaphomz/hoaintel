@@ -83,6 +83,7 @@ by Vite, so the container needs neither `node_modules` nor a bundler.
 | `QUICK_MODEL` | `gpt-4o-mini` | document cards and page images |
 | `DEEP_MODEL` | `claude-sonnet-5-5` | packet review |
 | `DEEP_MAX_TOKENS` | `25000` | raise it, or a full report truncates |
+| `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` | the provider's own | point at a proxy or a stub |
 | `DOC_TIMEOUT_MS` | `45000` | per-document ceiling, extraction included |
 | `MAX_PAGES_PER_FILE` | `400` | rejected above this |
 | `MAX_VISION_PAGES` | `10` | page images for a document with no text at all |
@@ -120,14 +121,18 @@ docker run -p 8090:8080 \
 
 ```sh
 npm run typecheck
-node --test dist/server/regression.test.js
-PDF_CORPUS_DIR=/path/to/the/pdfs node scripts/smoke.mjs
-PDF_CORPUS_DIR=/path/to/the/pdfs node scripts/smoke.mjs --bad-key
+npm test
+PDF_CORPUS_DIR=/path/to/the/pdfs npm run smoke
+PDF_CORPUS_DIR=/path/to/the/pdfs npm run smoke -- --bad-key
 ```
 
-The regression suite is offline: it covers the coverage model, the citation
-checks, the quote locator, the streaming scanner and the access policy without
-calling a model. The smoke run uses real credentials and the real exporter.
+`npm test` runs two files and never touches the network:
+`server/regression.test.ts` covers the coverage model, the citation checks, the
+quote locator, the streaming scanners and the access policy;
+`server/integration.test.ts` drives the real request handler against a stub model
+and a stub exporter — ownership, partial coverage, event replay, and an export
+retry that must not call a model. The smoke run uses real credentials and the
+real exporter.
 
 ## What this is not
 

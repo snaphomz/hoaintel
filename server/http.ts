@@ -1,10 +1,11 @@
-// A fetch-shaped POST over node:https, IPv4 only.
+// A fetch-shaped POST over node:https (or node:http for a local endpoint), IPv4 only.
 //
 // Node's built-in fetch (undici) times out to api.openai.com and api.anthropic.com
 // from this machine while curl and node:https connect in under a second. This keeps
 // the surface the callers use: ok, status, text(), and a web ReadableStream as `body`.
 // It also carries an AbortSignal, so a document deadline cancels the request instead
 // of abandoning it.
+import http from "node:http";
 import https from "node:https";
 import type { IncomingMessage } from "node:http";
 
@@ -31,12 +32,14 @@ export function postJson(
     const payload = Buffer.from(body, "utf8");
     const deadline = AbortSignal.timeout(timeoutMs);
     const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const plain = target.protocol === "http:";
+    const transport = plain ? http : https;
 
-    const request = https.request(
+    const request = transport.request(
       {
         protocol: target.protocol,
         host: target.hostname,
-        port: target.port || 443,
+        port: target.port || (plain ? 80 : 443),
         path: `${target.pathname}${target.search}`,
         method: "POST",
         family: 4,

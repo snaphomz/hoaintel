@@ -282,7 +282,6 @@ async function post(
 
 export interface DeepOptions {
   apiKey: string;
-  useGateway: boolean;
   model: string;
   documents: DocumentSource[];
   quickResults: { name: string; result?: QuickResult | null }[];
@@ -292,7 +291,6 @@ export interface DeepOptions {
 
 export async function runDeep({
   apiKey,
-  useGateway,
   model,
   documents,
   quickResults,
@@ -337,7 +335,7 @@ export async function runDeep({
   const openai = /^(gpt-|openai\/)/.test(model);
   const response = openai
     ? await post(
-        useGateway ? "https://api.freeaiapikey.com/v1/chat/completions" : "https://api.openai.com/v1/chat/completions",
+        `${config.openaiBase}/chat/completions`,
         { authorization: `Bearer ${apiKey}` },
         {
           model,
@@ -355,7 +353,7 @@ export async function runDeep({
         config.deepTimeoutMs,
       )
     : await post(
-        useGateway ? "https://api.freeaiapikey.com/v1/messages" : "https://api.anthropic.com/v1/messages",
+        `${config.anthropicBase}/messages`,
         { "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
         {
           model,

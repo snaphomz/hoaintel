@@ -19,7 +19,7 @@ npm ci
 python3 -m venv .venv && .venv/bin/python -m pip install -r export/requirements.txt
 npm run build            # tsc -> dist/server, vite -> dist/web
 node dist/server/index.js    # http://127.0.0.1:8099
-npm test                     # offline regression suite, no model calls
+npm test                     # both test files: no model calls, no network
 npm run typecheck
 ```
 
@@ -66,11 +66,12 @@ so the packet review still receives it and the card says `includedInReview`.
 | `server/http.ts` | `postJson` over `node:https`, IPv4 only |
 | `server/exporter.ts` | runs `export/buyer_report.py` |
 | `server/email.ts` | `.eml` writer; real SMTP only when `SMTP_URL` is set |
-| `server/regression.test.ts` | offline tests |
+| `server/regression.test.ts` | offline unit tests |
+| `server/integration.test.ts` | drives the real handler against a stub model and a stub exporter |
 | `web/src/` | React client: `useJob.ts` (SSE + upload), `components/` |
 | `export/` | the Python exporter (reportlab 4.5.1, pypdf 7.3.0, pydantic 2.14.4) |
 | `prompts/` | `quick.md`; rules are copies from `../workers-pdf-poc/prompts/` |
-| `scripts/smoke.mjs` | acceptance run against a live server |
+| `scripts/smoke.ts` | acceptance run against a live server |
 | `runs/<uuid>/` | per-job input, exports, page cache — gitignored |
 
 ## Traps — things that already broke
@@ -84,6 +85,9 @@ so the packet review still receives it and the card says `includedInReview`.
    `Math.min(config.deepMaxTokens, 16_384)`.
 4. **`config.ts` is the only place env is read.** It runs `loadEnv` before building the object,
    so nothing can capture a default too early — that bug caused "Incomplete report (max_tokens)".
+   `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` come from there too; the integration test points
+   them at a local stub, which is why `server/index.ts` exports `createHandler()` and only binds a
+   port when run directly.
 5. **SSE frames must be written through backpressure.** `emit()` used to destroy any client with
    `writableNeedDrain`. `deep:ready` is one large frame, so the next `emit` killed the socket and
    the browser never saw the review. Write it; only a 32 MB backlog is dropped.

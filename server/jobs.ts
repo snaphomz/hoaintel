@@ -182,7 +182,7 @@ function storeDocument(file: JobFile, pages: ReturnType<typeof documentPages>): 
   file.document = pages.some((page) => page.text) ? { filename: file.name, pages } : null;
 }
 
-function failDocument(job: Job, file: JobFile, message: string): void {
+export function failDocument(job: Job, file: JobFile, message: string): void {
   file.status = "error";
   file.error = message;
   emit(job, "doc:error", {
@@ -326,7 +326,6 @@ export async function startDeep(job: Job): Promise<void> {
   try {
     const { report, usage } = await runDeep({
       apiKey: key,
-      useGateway: config.useGateway,
       model: config.deepModel,
       documents,
       quickResults,

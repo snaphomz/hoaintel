@@ -6,14 +6,15 @@
     "lib": "lib"
   },
   "scripts": {
-    "test": "npm run build:server && node --test dist/server/regression.test.js",
+    "test": "npm run build:server && node --test dist/server/*.test.js",
     "build:server": "tsc -p tsconfig.json",
     "build:web": "vite build",
     "build": "npm run build:server && npm run build:web",
     "dev:server": "tsx watch server/index.ts",
     "dev:web": "vite",
     "start": "node dist/server/index.js",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit && tsc -p tsconfig.scripts.json",
+    "smoke": "tsx scripts/smoke.ts"
   },
   "repository": {
     "type": "git",
