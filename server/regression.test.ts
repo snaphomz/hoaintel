@@ -5,6 +5,7 @@ import type { IncomingMessage } from "node:http";
 
 import { accessPolicy } from "./access.js";
 import { documentPages, formatCoverage, packetCoverage, pageCoverage } from "./coverage.js";
+import { classify } from "./extract.js";
 import { KeyScanner, citationStatus, firstJsonObject, verify } from "./deep.js";
 import { normalizePoint, PointScanner } from "./quick.js";
 import { lineRects, locateQuote } from "./snippet.js";
@@ -58,6 +59,33 @@ test("packet coverage marks a packet partial and reports exclusions", () => {
   assert.equal(coverage.documents[0]?.error, null);
   assert.equal(coverage.documents[1]?.error, "Upload failed");
   assert.match(formatCoverage(coverage), /missing\.pdf: excluded \(Upload failed\)/);
+});
+
+test("a scanned document is read from its middle, in page order", () => {
+  const pages = Array.from({ length: 100 }, (_, index) => ({ page: index + 1, text: "", chars: 0 }));
+  const plan = classify(pages, { maxVisionPages: 10, mixedVisionPages: 0 });
+
+  assert.equal(plan.mode, "vision");
+  assert.deepEqual(
+    plan.visionPages.map((page) => page.page),
+    [46, 47, 48, 49, 50, 51, 52, 53, 54, 55],
+    "every page carries the same text, so the middle tenth is chosen, not pages 1-10",
+  );
+});
+
+test("a mixed document sends no page images unless asked", () => {
+  const pages = [
+    { page: 1, text: "An assessment is due.", chars: 18 },
+    { page: 2, text: "x".repeat(400), chars: 400 },
+    { page: 3, text: "", chars: 0 },
+  ];
+
+  assert.deepEqual(classify(pages, { maxVisionPages: 10, mixedVisionPages: 0 }).visionPages, [], "no images by default");
+  assert.deepEqual(
+    classify(pages, { maxVisionPages: 10, mixedVisionPages: 2 }).visionPages.map((page) => page.page),
+    [1, 3],
+    "the two sparse pages, in page order",
+  );
 });
 
 test("citation status distinguishes a match, a miss, an image and a short quote", () => {

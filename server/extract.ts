@@ -81,7 +81,7 @@ export interface ClassifiedPlan {
   mode: "text" | "vision";
   /** Pages that carry some native text. Every one of them is kept. */
   textPages: ExtractedPage[];
-  /** Pages too sparse to trust, least text first, capped. */
+  /** Pages too sparse to trust: least text first, then nearest the middle of the document. */
   visionPages: ExtractedPage[];
 }
 
@@ -98,10 +98,21 @@ export function classify(
   const textPages = pages.filter((page) => page.chars > 0);
   const sparsePages = pages.filter((page) => page.chars < MIN_TEXT_CHARS);
   const mostlyScanned = sparsePages.length === pages.length;
+
+  // The middle of a packet holds its substance. A cover sheet, a table of contents and the
+  // signature block sit at the ends, so when a scan gives every page the same amount of text —
+  // none — the choice must not fall back to page order and read the least informative tenth.
+  // A page nearer the middle wins; the distance is measured from the centre of the document.
+  const centre = (pages.length + 1) / 2;
+  const fromMiddle = (page: ExtractedPage): number => Math.abs(page.page - centre);
+
   const chosen = sparsePages
     .slice()
-    .sort((a, b) => a.chars - b.chars)
-    .slice(0, mostlyScanned ? maxVisionPages : mixedVisionPages);
+    .sort((a, b) => a.chars - b.chars || fromMiddle(a) - fromMiddle(b))
+    .slice(0, mostlyScanned ? maxVisionPages : mixedVisionPages)
+    // Read them in page order, so the prompt and the images follow the document.
+    .sort((a, b) => a.page - b.page);
+
   return {
     mode: textPages.length ? "text" : "vision",
     textPages,
