@@ -193,7 +193,7 @@ export function citationStatus(
   if (quote.length < 12 || !Number.isSafeInteger(source?.page) || !page) return "missing";
   const nativeText = page.nativeText || (page.route === "native" ? page.text : "");
   if (nativeText && normalizeCitation(nativeText).includes(quote)) return "matched";
-  if (page.route === "vision") return "image_unconfirmed";
+  if (page.route === "vision" || page.imageRead) return "image_unconfirmed";
   return "not_matched";
 }
 
@@ -280,6 +280,13 @@ async function post(
   return response;
 }
 
+/** A page the review is shown as an image, already rendered. */
+export interface ReviewImage {
+  filename: string;
+  page: number;
+  png: Buffer;
+}
+
 export interface DeepOptions {
   apiKey: string;
   model: string;
@@ -287,6 +294,8 @@ export interface DeepOptions {
   quickResults: { name: string; result?: QuickResult | null }[];
   coverage: PacketCoverage;
   onSection: (section: string) => void;
+  /** Scanned pages the review reads directly. Empty for a text-only packet. */
+  images?: ReviewImage[];
 }
 
 export async function runDeep({
@@ -296,6 +305,7 @@ export async function runDeep({
   quickResults,
   coverage,
   onSection,
+  images = [],
 }: DeepOptions): Promise<{ report: ReviewReport; usage: Usage }> {
   const chars = documents.reduce(
     (total, document) => total + document.pages.reduce((sum, page) => sum + (page.text?.length ?? 0), 0),
@@ -317,12 +327,29 @@ export async function runDeep({
       documents.map((document, index) => `${index + 1}. filename="${document.filename}" — ${document.pages.length} pages`).join("\n"),
     );
 
-  const blocks = [
+  const blocks: Record<string, unknown>[] = [
     ...documents.map((document) => asText(document)),
     digest(quickResults),
     `COVERAGE FROM THE PDF PIPELINE\n${formatCoverage(coverage)}\nState coverage gaps explicitly and draw no conclusions from omitted content.`,
     instruction,
-  ].map((text) => ({ type: "text" as const, text }));
+  ].map((text) => ({ type: "text", text }));
+
+  // The pages are attached after the text, each labelled, so the review can cite them by page. An
+  // image is not measured in characters, so the caller has already capped how many travel.
+  for (const image of images) {
+    blocks.push({ type: "text", text: `--- ${image.filename} page ${image.page} (image) ---` });
+    blocks.push(
+      /^(gpt-|openai\/)/.test(model)
+        ? {
+            type: "image_url",
+            image_url: { url: `data:image/png;base64,${image.png.toString("base64")}`, detail: "high" },
+          }
+        : {
+            type: "image",
+            source: { type: "base64", media_type: "image/png", data: image.png.toString("base64") },
+          },
+    );
+  }
 
   let text = "";
   let stopped = false;

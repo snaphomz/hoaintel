@@ -11,6 +11,8 @@ export interface PageSource {
   flags: string[];
   /** The PDF's own text layer for this page. Quotation checks run against this, never against a transcription. */
   nativeText: string;
+  /** True when the packet review was shown this page as an image, so its quotes cannot be verified. */
+  imageRead?: boolean;
 }
 
 export interface ExtractedPage {

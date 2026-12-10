@@ -19,6 +19,7 @@ import {
 import { Conflict, MemoryStore } from "./store.js";
 import { S3Emitter, reviewKey } from "./s3-emitter.js";
 import { shouldSkip } from "./lambda-worker.js";
+import { chooseReviewPages } from "./review-images.js";
 import type { JobState } from "./job-state.js";
 import { KeyScanner, citationStatus, firstJsonObject, verify } from "./deep.js";
 import { normalizePoint, PointScanner, salvageCut } from "./quick.js";
@@ -208,6 +209,59 @@ test("the retry helper retries only what is marked retryable", async () => {
   };
   await assert.rejects(() => withRetry(fatal), /400/);
   assert.equal(permanent, 1, "a non-retryable failure is raised at once");
+});
+
+const scan = (filename: string, pages: number) => ({
+  filename,
+  pages: Array.from({ length: pages }, (_, index) => ({ page: index + 1, text: "" })),
+});
+
+test("a scan is reviewed from its middle, capped per document", () => {
+  const chosen = chooseReviewPages([scan("minutes.pdf", 100)]);
+  assert.equal(chosen.length, 40, "40 pages per document");
+  assert.equal(chosen[0]?.page, 50, "the middle is dealt first");
+  assert.deepEqual(
+    chosen.map((entry) => entry.page).sort((a, b) => a - b),
+    Array.from({ length: 40 }, (_, index) => 31 + index),
+    "pages 31–70",
+  );
+});
+
+test("two scans get the full allowance each", () => {
+  const chosen = chooseReviewPages([scan("a.pdf", 100), scan("b.pdf", 100)]);
+  const perFile = (name: string) => chosen.filter((entry) => entry.filename === name).length;
+  assert.equal(perFile("a.pdf"), 40);
+  assert.equal(perFile("b.pdf"), 40);
+});
+
+test("six scans share the packet allowance instead of starving the later ones", () => {
+  const documents = ["a", "b", "c", "d", "e", "f"].map((name) => scan(`${name}.pdf`, 60));
+  const chosen = chooseReviewPages(documents);
+  const counts = documents.map((document) => chosen.filter((entry) => entry.filename === document.filename).length);
+  assert.equal(chosen.length, 80, "the packet ceiling holds");
+  assert.deepEqual(counts, [14, 14, 13, 13, 13, 13], "dealt round-robin, not in manifest order");
+});
+
+test("a few scanned pages in a text packet still reach the review", () => {
+  const mixed = {
+    filename: "reserve.pdf",
+    pages: [
+      { page: 1, text: "x".repeat(400) },
+      { page: 2, text: "" },
+      { page: 3, text: "x".repeat(400) },
+      { page: 4, text: "short" },
+    ],
+  };
+  const chosen = chooseReviewPages([mixed]);
+  assert.deepEqual(chosen.map((entry) => entry.page).sort((a, b) => a - b), [2, 4], "the two sparse pages");
+});
+
+test("a page read by the review as an image cannot confirm its own quotations", () => {
+  const page = { page: 7, text: "", route: "empty" as const, flags: [], nativeText: "", imageRead: true };
+  assert.equal(citationStatus({ page: 7, quote: "A special assessment of $18,000 is due." }, page), "image_unconfirmed");
+
+  const checked = { page: 7, text: "Anything", route: "native" as const, flags: [], nativeText: "A special assessment of $18,000 is due.", imageRead: true };
+  assert.equal(citationStatus({ page: 7, quote: "A special assessment of $18,000 is due." }, checked), "matched", "a real text layer still wins");
 });
 
 test("citation status distinguishes a match, a miss, an image and a short quote", () => {

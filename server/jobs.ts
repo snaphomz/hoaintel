@@ -7,12 +7,15 @@ import type { ServerResponse } from "node:http";
 import type { Emitter } from "./emitter.js";
 
 import { config, apiKeys, deepKey } from "./config.js";
+import { VISION_CONCURRENCY } from "./constants.js";
+import { chooseReviewPages } from "./review-images.js";
+import type { ReviewImage } from "./deep.js";
 import { documentPages, packetCoverage, pageCoverage } from "./coverage.js";
 import { citationStatus, runDeep, verify } from "./deep.js";
-import { classify, extractPageTexts, pdfInfo } from "./extract.js";
+import { classify, extractPageTexts, pdfInfo, renderPagePng } from "./extract.js";
 import { renderBuyerPdf, writeRunDirectory } from "./exporter.js";
 import { runQuick } from "./quick.js";
-import { round, safeName, sseFrame, withRetry } from "./util.js";
+import { mapBounded, round, safeName, sseFrame, withRetry } from "./util.js";
 import type {
   DeepState,
   DocStatus,
@@ -304,6 +307,30 @@ export async function startDeep(job: Job): Promise<void> {
   const started = performance.now();
   const quickResults = job.files.map((file) => ({ name: file.name, result: file.result }));
 
+  // The review is the record, so it reads the scanned pages the card could not: up to 40 per
+  // document and 80 per packet, dealt round-robin so one large scan cannot take the whole allowance.
+  // A render failure is not fatal — the review proceeds with whatever pages it has.
+  const paths = new Map(
+    job.files.filter((file) => file.document && file.path).map((file) => [file.name, file.path as string]),
+  );
+  const chosenPages = chooseReviewPages(documents, {
+    perDocument: config.deepVisionPages,
+    perPacket: config.deepVisionPagesTotal,
+  });
+  const images: ReviewImage[] = [];
+  if (chosenPages.length) {
+    const rendered = await mapBounded(chosenPages, VISION_CONCURRENCY, async (choice) => {
+      const path = paths.get(choice.filename);
+      if (!path) return null;
+      try {
+        return { filename: choice.filename, page: choice.page, png: await renderPagePng(path, choice.page) };
+      } catch {
+        return null;
+      }
+    }).catch(() => []);
+    for (const image of rendered) if (image) images.push(image);
+  }
+
   try {
     const { report, usage } = await withRetry(async () => runDeep({
       apiKey: key,
@@ -311,11 +338,22 @@ export async function startDeep(job: Job): Promise<void> {
       documents,
       quickResults,
       coverage,
+      images,
       onSection: (section) => {
         job.sections.push(section);
         job.emitter.section(section);
       },
     }), { attempts: 3 });
+
+    // Mark every page the review saw as an image before verifying. Without this the pages carry
+    // route `empty` from extraction, the text-layer test fails, and every quotation from them would
+    // be recorded as a failed citation rather than an unconfirmed one.
+    for (const image of images) {
+      const document = documents.find((entry) => entry.filename === image.filename);
+      const page = document?.pages.find((entry) => entry.page === image.page);
+      if (page) page.imageRead = true;
+    }
+
     const citations = verify(report, documents);
 
     job.deep = {

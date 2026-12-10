@@ -101,6 +101,9 @@ export const config = {
   docTimeoutMs: limit("DOC_TIMEOUT_MS", 45_000, 1, 3_600_000),
   mixedVisionPages: limit("MIXED_VISION_PAGES", 0, 0, 30),
   maxVisionPages: limit("MAX_VISION_PAGES", 10, 0, 30),
+  /** Pages the packet review may read as images, per document and across the packet. */
+  deepVisionPages: limit("DEEP_VISION_PAGES", 40, 0, 400),
+  deepVisionPagesTotal: limit("DEEP_VISION_PAGES_TOTAL", 80, 0, 800),
   quickMaxChars: limit("QUICK_MAX_CHARS", 80_000),
   quickTimeoutMs: limit("QUICK_TIMEOUT_MS", 120_000),
   deepMaxChars: limit("DEEP_MAX_CHARS", 800_000),

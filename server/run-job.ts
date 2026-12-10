@@ -4,7 +4,7 @@
 // already does the work correctly and is already tested. What changes is where its inputs come from
 // and where its output goes: files are downloaded into /tmp, cards are written by the S3 emitter, and
 // the finished PDF is uploaded at the end.
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { jobs, processOne, pump, type Job, type JobFile } from "./jobs.js";
@@ -171,7 +171,8 @@ async function processDocument(options: RunJobOptions, job: Job, file: JobFile):
       usage: file.usage,
     });
   }
-  await rm(file.path ?? "", { force: true }).catch(() => {});
+  // The input stays until the whole run ends: the packet review renders scanned pages from it. The
+  // handler deletes /tmp/runs/{jobId} in a finally, so nothing survives the invocation.
 }
 
 async function uploadReport(options: RunJobOptions, job: Job): Promise<void> {
