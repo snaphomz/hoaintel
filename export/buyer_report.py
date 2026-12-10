@@ -51,7 +51,11 @@ def export(run: Path, generated: str) -> bytes:
     documents = [{"filename": doc["filename"], "pages": len(doc["pages"])} for doc in extracts]
     result = {
         "report": report,
-        "meta": {"documents": documents, "total_pages": sum(doc["pages"] for doc in documents)},
+        "meta": {
+            "documents": documents,
+            "total_pages": sum(doc["pages"] for doc in documents),
+            "coverage": metrics.get("coverage"),
+        },
         "verification": {"total_evidence_items": len(items), "counts": counts, "items": items,
                          "supplemental_items": supplemental},
     }

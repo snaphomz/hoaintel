@@ -408,6 +408,34 @@ def _evidence_cards(result: dict) -> list[list]:
     return cards
 
 
+def _page_ranges(pages: list[int]) -> str:
+    ranges = []
+    for page in sorted(set(pages)):
+        if ranges and page == ranges[-1][1] + 1:
+            ranges[-1][1] = page
+        else:
+            ranges.append([page, page])
+    return ", ".join(str(first) if first == last else f"{first}–{last}" for first, last in ranges)
+
+
+def _coverage_notes(meta: dict) -> list:
+    """Name the gaps the pipeline could not read, so the buyer is never misled by silence."""
+    coverage = meta.get("coverage") or {}
+    if not coverage.get("partial"):
+        return []
+    notes = [_p("Partial packet coverage", "heading")]
+    for doc in coverage.get("documents", []):
+        filename = doc["filename"]
+        if doc.get("error"):
+            notes.append(_p(f'{filename} was excluded. {doc["error"]}', "meta"))
+            continue
+        if doc.get("unread_pages"):
+            notes.append(_p(f'{filename}: unread pages {_page_ranges(doc["unread_pages"])}.', "meta"))
+        if doc.get("sparse_pages"):
+            notes.append(_p(f'{filename}: sparse text only on pages {_page_ranges(doc["sparse_pages"])}.', "meta"))
+    return notes
+
+
 def _layout(result: dict, items: list[Item], figures: dict, online_url: str, limit: int, generated: str,
             evidence_cards: list[list] | None = None) -> bytes:
     report = result.get("report") or {}
@@ -423,6 +451,7 @@ def _layout(result: dict, items: list[Item], figures: dict, online_url: str, lim
     if date:
         scope += f" / Reviewed {date}"
     story = [_p("BUYER DUE DILIGENCE", "kicker"), _p(title, "title"), _p(scope, "meta")]
+    story.extend(_coverage_notes(meta))
     overview = _text((report.get("packet") or {}).get("assessment"))
     if len(overview) > 375:
         overview = re.split(r"(?<=[.!?])\s+(?=[A-Z])", overview, maxsplit=1)[0]
