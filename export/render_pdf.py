@@ -186,15 +186,23 @@ def _items(result: dict) -> list[Item]:
             label = "Potential legal conflict"
         positions = {(index, position) for position in range(len(evidence))}
         weak = bool(positions & failed_sources)
-        if (classification == "non_compliant" and status == "fail"
-                and entry.get("requirement_type") == "law" and positions <= confirmed and not weak):
-            label = "Confirmed violation"
-        elif status in ("pass", "fail") and (weak or not positions <= confirmed):
+        evidence_numbers = set().union(*(
+            _numeric_tokens(_text(source.get("quote")))
+            for position, source in enumerate(evidence) if (index, position) in confirmed
+        ))
+        figures_need_confirmation = bool(_numeric_tokens(f"{title} {body}") - evidence_numbers)
+        if classification == "non_compliant" and entry.get("requirement_type") == "law":
+            label = "Potential legal conflict"
+        if status in ("pass", "fail") and (weak or not positions <= confirmed or figures_need_confirmation):
             label = "Source needs confirmation"
         if weak and label not in ("Source needs confirmation", "Insufficient evidence"):
             label += " / source needs confirmation"
+        if figures_need_confirmation and label != "Source needs confirmation":
+            label += " / figures or dates need confirmation"
         rank = 3 * _SEVERITY.get(entry.get("severity"), 0)
-        rank += 5 if label == "Confirmed violation" else 3 if law or classification == "potential_legal_conflict" else 1
+        rank += 3 if law or label == "Potential legal conflict" else 1
+        if weak or not positions <= confirmed or figures_need_confirmation:
+            rank = min(rank, 7)
         authority = _text(law.get("law") or entry.get("authority"))
         if label == "Insufficient evidence":
             rank = min(rank, 7)
@@ -234,6 +242,8 @@ def _items(result: dict) -> list[Item]:
             ):
                 continue  # the ownership entry already compares both sources and retains the pet limit
             rank = 8 if topic in ("antennas", "signs", "vehicles", "approvals") else 5
+            if any((index, position) in conflict_sources for position in range(len(evidence))):
+                rank = min(rank, 7)
             items.append(Item("architecture", title, " ".join(filter(None, parts)), label, citations,
                               rank=rank, topic=topic))
 
@@ -257,6 +267,11 @@ def _items(result: dict) -> list[Item]:
     return sorted(items, key=lambda item: -item.rank)
 
 
+def _numeric_tokens(text: str) -> set[str]:
+    return {value.replace(",", "").replace(" ", "")
+            for value in re.findall(r"(?<!\w)-?\d[\d,]*(?:\.\d+)?(?:\s*%)?", text)}
+
+
 def _figures(result: dict) -> dict[str, list[tuple[str, str, str]]]:
     report = result.get("report") or {}
     figures = report.get("key_figures") or []
@@ -278,7 +293,9 @@ def _figures(result: dict) -> dict[str, list[tuple[str, str, str]]]:
             if (cites and 0 < len(value) <= 170 and len(label) <= 150
                     and not re.search(r"\bhistorical\b|\bprior (?:year|period)\b", label, re.I)
                     and re.search(pattern, label, re.I)):
-                candidates.append((index in flagged, "monthly" in label.casefold() and key != "dues",
+                numbers = _numeric_tokens(value)
+                unsupported = not numbers or not numbers <= _numeric_tokens(_text(entry.get("quote")))
+                candidates.append((index in flagged or unsupported, "monthly" in label.casefold() and key != "dues",
                                    index, label, value, cites[0], entry.get("basis")))
         if candidates:
             weak, _, index, label, value, cite, basis = min(candidates)
@@ -466,8 +483,6 @@ def _layout(result: dict, items: list[Item], figures: dict, online_url: str, lim
             f'<link href="{escape(online_url, quote=True)}" color="#12655E"><u>Open the complete online review</u></link>',
             _STYLE["body"],
         ))
-    else:
-        story.append(_p("The complete online review contains the remaining findings and quotations."))
 
     visible = [
         item for item in items
@@ -507,7 +522,7 @@ def _layout(result: dict, items: list[Item], figures: dict, online_url: str, lim
     closing.append(_p(
         "This review covers the uploaded documents. Current finances, coverage and enforcement "
         "require records for the relevant period. Citation checks assess quoted text and page location. "
-        "The complete online review includes the full findings, supporting quotations and analysis limitations.",
+        "Confirm material numbers, dates and conclusions against the relevant records.",
         "meta",
     ))
     story.append(KeepTogether(closing))

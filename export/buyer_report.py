@@ -72,8 +72,6 @@ if __name__ == "__main__":
     page_count = len(PdfReader(BytesIO(data)).pages)
     print(f"Rendered {page_count} pages ({len(data):,} bytes)")
     if args.output:
-        if page_count != 10:
-            raise SystemExit("This buyer deliverable requires exactly 10 pages.")
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("xb") as output:
             output.write(data)

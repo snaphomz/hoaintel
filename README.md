@@ -1,130 +1,136 @@
-# HOAIntel progressive review — localhost demo
+# HOAIntel progressive review
 
-Per-document cards while a full review is written in the background, on one machine,
-with no cloud services, no database and no auth.
+Upload one to eight HOA disclosure PDFs. A card appears for each document as its
+quick review finishes, and the packet review follows once every document has been
+read. The result is a buyer PDF alongside the review in the browser.
+
+## Run locally
+
+Node 24, Poppler (`pdfinfo`, `pdftotext`, `pdftoppm`), Python 3 with the pinned
+exporter dependencies, and the API keys in `.env`.
 
 ```sh
-cp .env.example .env      # then set FREEAIAPI_KEY
-node server.mjs
+cp .env.example .env          # then set OPENAI_API_KEY and ANTHROPIC_API_KEY
+npm ci
+python3 -m venv .venv
+.venv/bin/python -m pip install -r export/requirements.txt
+npm run build                 # dist/server (TypeScript) and dist/web (Vite)
+node dist/server/index.js     # http://127.0.0.1:8099
 ```
 
-Open <http://127.0.0.1:8099>, drop up to eight PDFs, and watch the cards arrive.
+For development, `npm run dev:server` (tsx watch) and `npm run dev:web` (Vite on
+5173, proxying `/api` to 8099) run side by side.
 
 ## How it works
 
 ```
-upload ──► pdftotext ──► quick pass (one call per document) ──► card, streaming
-                            │
-                            └─► deep pass (one call for the packet) ──► PDF + citation check
+upload ──► pdftotext -layout ──► quick pass (one call per document) ──► card
+             (no OCR)              │
+                                   └─► packet review (one call) ──► citation check ──► PDF
 ```
 
-**Extraction is free.** `pdftotext -layout` read all 143 pages of the benchmark packet in
-354 ms. There is no OCR stage.
+**Extraction is text first.** `pdftotext -layout` is free and fast. A page with
+fewer than 200 non-space characters is a candidate for image reading, and pages
+that need it go to the vision model inside the same quick-pass call that writes
+the points. There is no OCR stage: it was measured to cost more CPU than it saved.
 
-**Vision on demand.** A page is only read by a model when it has no text of its own. On the
-benchmark packet that is zero pages — the six near-blank pages are signature pages and are
-skipped. A fully scanned document is read from page images by the same quick-pass call that
-produces the points, so there is no separate transcription step.
+**The two passes are not a funnel.** The quick pass is for the reader's eyes. The
+packet review receives the full extracted text of every document, with the
+quick-pass output as an orientation digest only. On the benchmark packet,
+summaries alone confirmed 7 of 14 citations against 33 of 34 with real page text.
 
-**The two passes are not a funnel.** The quick pass is for the user's eyes. The deep pass
-receives the full extracted page text for every document, with the quick-pass output as an
-orientation digest only. This project measured what the alternative costs: summaries alone
-confirmed 7 of 14 finding citations, against 33 of 34 with real page text
-(`../PDF_PROCESSING.md`).
+**A failed quick pass does not lose the document.** The text layer is stored
+before the model is called, so a document whose quick review fails is still
+included in the packet review, and the card says so.
 
-**Vision-read quotes are counted separately.** `verify()` checks quotations against extracted
-text. A quote from a page image cannot be checked that way, so it is reported as
-`N quote(s) came from pages read as images` and left out of the confirmation ratio rather than
-being scored as a failure.
+**Quotations are checked against the page they cite.** A quote that matches the
+PDF's own text is `matched`. A quote from a page read as an image cannot be
+checked that way and is reported as unconfirmed rather than counted as a failure.
+Each finding carries its own count.
+
+**Coverage is stated, not implied.** Excluded files, unread pages and pages with
+only sparse text are named in the UI, given to the packet review as context, and
+printed on the first page of the buyer PDF.
 
 ## Files
 
-| Path | What it does |
+| Path | Role |
 |---|---|
-| `server.mjs` | routing, SSE, the sequential document queue, the in-memory job map |
-| `lib/extract.mjs` | `pdfinfo`, `pdftotext`, page images, the text/vision split |
-| `lib/quick.mjs` | the per-document prompt, streamed JSON, the point scanner |
-| `lib/deep.mjs` | the Claude call, the digest, section tracking, `verify()` |
-| `lib/export.mjs` | writes the run directory and calls the existing buyer PDF exporter |
-| `lib/email.mjs` | `.eml` writer, plus SMTP if `SMTP_URL` is set |
-| `prompts/` | `quick.md`; `hoa-rules.md` and `analysis-instructions.md` copied verbatim from `../workers-pdf-poc/prompts/` |
+| `server/index.ts` | routing, SSE, static files |
+| `server/jobs.ts` | the queue, the job store, the review, export, retention |
+| `server/config.ts` | every environment value, read once after `.env` |
+| `server/extract.ts` | `pdfinfo`, `pdftotext`, `pdftoppm`, the text/image split |
+| `server/quick.ts` | the quick pass and its streamed point scanner |
+| `server/deep.ts` | the packet review, section tracking, citation checks |
+| `server/snippet.ts` | word boxes, the quote locator, the page SVG |
+| `server/coverage.ts` | per-page routes and packet coverage |
+| `server/access.ts` | the proxy identity and origin policy |
+| `server/exporter.ts` | runs `export/buyer_report.py` |
+| `web/` | the React client |
+| `export/` | the Python buyer-PDF exporter, pinned |
+| `prompts/` | the quick prompt and the analysis rules |
+| `runs/<uuid>/` | per-job input, exports and page cache — never committed |
 
-The demo calls the exporter in `../workers-pdf-poc/`.
-
-## Email
-
-Without `SMTP_URL`, the server writes `runs/<job>/email.eml` — a real MIME message with the PDF
-attached — and says plainly that nothing was sent. Downloading always works.
-
-## The PDF
-
-The 10-page buyer report comes from `../workers-pdf-poc/export/buyer_report.py`, unchanged. It
-needs `reportlab`, `pypdf` and `pydantic`; the demo looks for `./.venv/bin/python` first, then
-`../workers-pdf-poc/.venv/bin/python`, then `python3`:
-
-```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install -r ../workers-pdf-poc/export/requirements.txt
-```
-
-Set `HOAINTEL_PYTHON` to override. The exporter fails loudly when the report cannot fill exactly
-ten pages; the demo surfaces that failure instead of shipping a shorter file.
-
-## What the acceptance run measured
-
-The six-document packet, 143 pages, real API keys, on this machine:
-
-| | |
-|---|---|
-| first card on screen | **13.5 s** |
-| each document, processing time | **7.8 s – 13.4 s** |
-| all six cards | ~62 s |
-| deep review | **84.6 s**, 20 findings |
-| quotations verified | **50/60** on the scripted run, **66/76** on the browser run |
-| buyer PDF | **10 pages**, 20 KB |
-| end to end | **146.8 s** |
-
-The Cloudflare pipeline this replaces measured 4 min 00 s – 6 min 36 s on the same packet
-(`../PDF_PROCESSING.md`), with 91 OCR calls. This run made **zero**.
-
-The unverified quotations are not random. They come from the scanned CC&Rs, whose text layer
-renders some glyphs as `r:esidents` and `adver:tisir:g`; the model quotes what it reads and the
-checker cannot find that substring in the layer. The count is shown to the user either way.
-
-Reopen a running or finished job with `?job=<id>` — the page replays the server's snapshot.
+The server has no runtime npm dependencies. The client is bundled to static files
+by Vite, so the container needs neither `node_modules` nor a bundler.
 
 ## Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AI_PROVIDER` | `freeaiapi` when `FREEAIAPI_KEY` is set, otherwise `direct` | Requests stay with the selected provider |
-| `FREEAIAPI_KEY` | — | FreeAIAPI token for both passes |
-| `OPENAI_API_KEY` | — | quick pass and page images |
-| `ANTHROPIC_API_KEY` | — | deep review |
-| `QUICK_MODEL` | `openai/gpt-6.2-sol` on the gateway, `gpt-4o-mini` direct | document cards and page images |
-| `DEEP_MODEL` | `claude-sonnet-5-5` | direct-provider override; gateway uses `anthropic/claude-haiku-5.5` |
-| `DOC_TIMEOUT_MS` | `45000` | per-document ceiling; the queue moves on |
-| `MAX_VISION_PAGES` | `10` | cap on pages read as images for a scan |
-| `MIXED_VISION_PAGES` | `0` | blank pages to image-read inside a text document; raise if a packet has scanned inserts |
-| `QUICK_MAX_CHARS` | `80000` | per-document text budget for the quick pass |
-| `PAGE_DPI` | `140` | page image resolution |
-| `HOAINTEL_ENV_FILE` | `.env` | env file path |
-| `HOAINTEL_RUNS_DIR` | `runs/` | directory for uploads, extracted text, and generated reports |
-| `PORT` / `HOST` | `8099` / `127.0.0.1` | bind address |
+| `AI_PROVIDER` | `direct` | `direct` or `freeaiapi` |
+| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | — | quick pass / packet review |
+| `QUICK_MODEL` | `gpt-4o-mini` | document cards and page images |
+| `DEEP_MODEL` | `claude-sonnet-5-5` | packet review |
+| `DEEP_MAX_TOKENS` | `25000` | raise it, or a full report truncates |
+| `DOC_TIMEOUT_MS` | `45000` | per-document ceiling, extraction included |
+| `MAX_PAGES_PER_FILE` | `400` | rejected above this |
+| `MAX_VISION_PAGES` | `10` | page images for a document with no text at all |
+| `MIXED_VISION_PAGES` | `0` | page images inside a mostly-text document |
+| `MAX_ACTIVE_JOBS` | `3` | concurrent jobs |
+| `HOAINTEL_RETENTION_HOURS` | `24` | how long a finished run is kept |
+| `HOAINTEL_PROXY_SECRET` | — | required when `HOST` is not loopback |
+| `HOAINTEL_PUBLIC_ORIGIN` | — | required with the secret |
+| `HOAINTEL_RUNS_DIR` | `runs/` | where runs are written |
+| `HOAINTEL_PYTHON` | `.venv/bin/python` | exporter interpreter |
 
-The FreeAIapikey.com route uses GPT-6.2 Sol for document cards and Claude Haiku 5.5 for the final review. Set the key for `api.freeaiapikey.com` as `FREEAIAPI_KEY`. Use `AI_PROVIDER=direct` with first-party keys to compare against the earlier run. [Gateway setup](https://www.freeaiapikey.com/docs)
+## Shared deployment
 
-## Acceptance
+The app refuses to bind a non-loopback address unless `HOAINTEL_PROXY_SECRET` (32
+characters or more) and `HOAINTEL_PUBLIC_ORIGIN` are set. In that mode every
+request must arrive through a proxy that replaces `X-HOAIntel-Proxy-Secret` with
+the configured secret and `X-HOAIntel-User` with a verified identity. Jobs belong
+to the identity that created them; anyone else gets 404. `/health` is exempt so a
+platform health check can reach it.
+
+Cloudflare Containers runs this image as-is, behind a Worker and a Durable Object.
+The Worker is the only ingress, which is where the identity comes from, and it
+needs `enableInternet: true` so the container can reach the model APIs. Set a long
+inactivity timeout: a container that sleeps comes back with a fresh disk, so
+`runs/` and the in-memory job list are gone.
 
 ```sh
-PDF_CORPUS_DIR=/path/to/the/six/pdfs node scripts/smoke.mjs
-PDF_CORPUS_DIR=/path/to/the/six/pdfs node scripts/smoke.mjs --bad-key
+docker build -t hoaintel .
+docker run -p 8090:8080 \
+  -e HOAINTEL_PROXY_SECRET=... -e HOAINTEL_PUBLIC_ORIGIN=https://review.example.com \
+  -e OPENAI_API_KEY=... -e ANTHROPIC_API_KEY=... hoaintel
 ```
 
-`--bad-key` fails the OpenAI calls on purpose and checks the run still finishes honestly:
-six failed rows, a reported deep-review error, no crash.
+## Verify
 
-## What this demo is not
+```sh
+npm run typecheck
+node --test dist/server/regression.test.js
+PDF_CORPUS_DIR=/path/to/the/pdfs node scripts/smoke.mjs
+PDF_CORPUS_DIR=/path/to/the/pdfs node scripts/smoke.mjs --bad-key
+```
 
-No health score, no grade, no history, no accounts, no database, no deployment. A restart loses
-the job list; the files stay under `runs/`.
+The regression suite is offline: it covers the coverage model, the citation
+checks, the quote locator, the streaming scanner and the access policy without
+calling a model. The smoke run uses real credentials and the real exporter.
+
+## What this is not
+
+No health score, no grade, no accounts, no database. A restart discards the job
+list; finished runs are swept after the retention period. It reads documents and
+cannot inspect the property, and it is not legal advice.
