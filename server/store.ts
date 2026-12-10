@@ -174,7 +174,7 @@ export class MemoryStore implements ObjectStore {
     this.bytes.delete(key);
   }
 
-  async putBytes(key: string, value: Uint8Array): Promise<string> {
+  async putBytes(key: string, value: Uint8Array, _contentType?: string): Promise<string> {
     this.bytes.set(key, value.slice());
     return `"b${++this.counter}"`;
   }
