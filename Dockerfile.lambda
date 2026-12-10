@@ -1,0 +1,60 @@
+# The worker image: a Lambda runtime with poppler and the Python exporter inside it.
+#
+# This is not the image the local server runs. That one keeps `node dist/server/index.js` as its
+# entry point and serves HTTP; this one is entered by the Lambda runtime interface client, which
+# calls `dist/server/lambda-worker.handler` and hands it one `{jobId, userId}` at a time.
+FROM node:24-bookworm-slim AS build
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY tsconfig.json ./
+COPY server ./server
+# Tests are compiled by the same config; they have no business in the image.
+RUN npx tsc -p tsconfig.json && rm -f dist/server/*.test.js dist/server/*.test.js.map
+
+# Runtime dependencies only. The server has five and none of them is a framework.
+FROM node:24-bookworm-slim AS deps
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+
+
+FROM public.ecr.aws/lambda/nodejs:24
+
+# The Lambda image is Amazon Linux 2023, and its own `python3` cannot import `_ssl`: the
+# interpreter is built against OpenSSL 3.0 symbols (`COMP_get_type`) that the 3.5.8 the image now
+# ships has removed, so `pip` cannot reach PyPI at all. Rather than fight the distro packages, the
+# exporter gets a self-contained interpreter that carries its own OpenSSL — uv's standalone build.
+# `tar` and `gzip` are what uv needs to unpack it.
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+RUN dnf install -y poppler-utils tar gzip \
+ && dnf clean all \
+ && rm -rf /var/cache/dnf
+
+WORKDIR /var/task
+
+# `config.ts` finds the project root by walking up for prompts/ and export/, so these two must sit
+# beside dist/ or the pipeline cannot find its prompt or its exporter.
+COPY --from=build /app/dist/server ./dist/server
+COPY --from=deps /app/node_modules ./node_modules
+COPY package.json ./package.json
+COPY export ./export
+COPY prompts ./prompts
+
+ENV UV_PYTHON_INSTALL_DIR=/opt/python
+
+# 3.12 is pinned by uv to the newest patch; the exporter's three pinned packages are the real
+# constraint (see export/requirements.txt).
+RUN uv python install 3.12 \
+ && uv venv --python 3.12 /opt/exporter \
+ && uv pip install --python /opt/exporter/bin/python -r export/requirements.txt
+
+# config.ts reads this to find the interpreter.
+ENV HOAINTEL_PYTHON=/opt/exporter/bin/python \
+    HOAINTEL_RUNS_DIR=/tmp/runs \
+    AI_PROVIDER=direct
+
+# The runtime interface client replaces the handler at deploy time; this is the local default.
+CMD ["dist/server/lambda-worker.handler"]

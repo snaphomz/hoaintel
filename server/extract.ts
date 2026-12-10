@@ -93,7 +93,7 @@ export interface ClassifiedPlan {
  */
 export function classify(
   pages: readonly ExtractedPage[],
-  { mixedVisionPages = config.mixedVisionPages, maxVisionPages = config.maxVisionPages } = {},
+  { mixedVisionPages = config.mixedVisionPages, ocrPages = config.ocrPagesPerDocument } = {},
 ): ClassifiedPlan {
   const textPages = pages.filter((page) => page.chars > 0);
   const sparsePages = pages.filter((page) => page.chars < MIN_TEXT_CHARS);
@@ -109,7 +109,7 @@ export function classify(
   const chosen = sparsePages
     .slice()
     .sort((a, b) => a.chars - b.chars || fromMiddle(a) - fromMiddle(b))
-    .slice(0, mostlyScanned ? maxVisionPages : mixedVisionPages)
+    .slice(0, mostlyScanned ? ocrPages : mixedVisionPages)
     // Read them in page order, so the prompt and the images follow the document.
     .sort((a, b) => a.page - b.page);
 

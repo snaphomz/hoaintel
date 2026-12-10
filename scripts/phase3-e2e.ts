@@ -193,7 +193,7 @@ try {
 const jobId = `e2e-${Date.now().toString(36)}`;
 const userId = "u_e2e";
 const store = new S3Store(bucket);
-const base = `${userId}/jobs/${jobId}`;
+const base = `jobs/${userId}/${jobId}`;
 
 const files = [
   { index: 0, name: "native.pdf", size: native.length },

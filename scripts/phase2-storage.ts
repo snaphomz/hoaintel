@@ -56,7 +56,7 @@ check("a duplicate create is refused by S3", duplicate === "Conflict", duplicate
 const stale = await readState(store, userId, jobId);
 await updateState(store, userId, jobId, (state) => ({ ...state, status: "queued" }));
 const refused = await store
-  .put(`u_phase2/jobs/${jobId}/status.json`, { ...stale!.state, status: "failed" }, { ifMatch: stale!.etag })
+  .put(`jobs/u_phase2/${jobId}/status.json`, { ...stale!.state, status: "failed" }, { ifMatch: stale!.etag })
   .then(() => "wrote anyway", (error) => (error instanceof Conflict ? "Conflict" : String(error)));
 check("a stale If-Match is refused", refused === "Conflict", refused);
 

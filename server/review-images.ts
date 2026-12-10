@@ -1,13 +1,14 @@
-// Which pages of a scanned packet the packet review reads as images.
+// Which pages the packet review still has to read as images.
 //
-// The quick pass reads ten pages per document because its card has to arrive quickly. The review is
-// the record, so it reads far more — but not without a ceiling, because every image spends context.
-// The rule is settled in section 4.5 of the design:
+// Since the OCR stage (section 4.3) the review receives text by default, so this is a **fallback**, not
+// a plan: it fires only for pages whose text is still insufficient — pages the OCR could not read,
+// pages its allowance never reached, and sparse native pages with no transcription. A page the OCR
+// transcribed is never re-read as a picture; that would pay twice and turn an honest
+// `ocr_unconfirmed` into a weaker `image_unconfirmed`.
 //
-//   40 pages per document, 80 per packet, dealt round-robin across documents.
-//
-// Round-robin is the load-bearing part. Filling in manifest order would let the first two scans take
-// the whole allowance and leave the rest of the packet unread.
+// The ceiling survives at 40 pages per document and 80 per packet, dealt round-robin. Round-robin is
+// the load-bearing part: filling in manifest order would let the first two scans take the whole
+// allowance and leave the rest of the packet unread.
 import { MIN_TEXT_CHARS } from "./constants.js";
 
 /** Below this many non-space characters a page is a candidate to be read as an image. */
@@ -19,6 +20,8 @@ export interface ReviewPageCandidate {
   page: number;
   /** Non-space characters on the page. */
   chars: number;
+  /** True when the page has no usable text, so an image is the only way to read it. */
+  unread: boolean;
 }
 
 export interface ReviewPageChoice {
@@ -29,6 +32,7 @@ export interface ReviewPageChoice {
 export interface PageLike {
   page: number;
   text: string;
+  flags?: readonly string[];
 }
 
 /**
@@ -45,8 +49,10 @@ export function candidatesOf(filename: string, pages: readonly PageLike[]): Revi
       filename,
       page: page.page,
       chars: page.text.replace(/\s/g, "").length,
+      // A sparse page with native text is readable enough to stand; a page with none is not.
+      unread: page.text.trim() === "" || (page.flags ?? []).includes("sparse_text_only"),
     }))
-    .filter((candidate) => candidate.chars < MIN_TEXT_CHARS)
+    .filter((candidate) => candidate.unread && candidate.chars < MIN_TEXT_CHARS)
     .sort(
       (a, b) =>
         a.chars - b.chars ||

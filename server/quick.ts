@@ -3,11 +3,10 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { config } from "./config.js";
-import { VISION_CONCURRENCY } from "./constants.js";
-import { markPages, renderPagePng } from "./extract.js";
+import { markPages } from "./extract.js";
 import { postJson } from "./http.js";
-import { mapBounded, truncateMiddle, withRetry } from "./util.js";
-import type { ExtractedPage, Figure, PageSource, PageText, Point, QuickResult, Severity, Usage } from "./types.js";
+import { truncateMiddle, withRetry } from "./util.js";
+import type { Figure, PageSource, Point, QuickResult, Severity, Usage } from "./types.js";
 
 const CATEGORIES = new Set(["money", "reserves", "condition", "insurance", "use", "governance", "exposure"]);
 const SEVERITIES = new Set(["high", "medium", "low", "none"]);
@@ -213,8 +212,10 @@ async function postStream({ apiKey, useGateway, payload, onDelta, onUsage, signa
 
 export interface QuickPlan {
   mode: "text" | "vision";
+  /** Pages that carry text: native, or transcribed by the OCR stage. */
   textPages: PageSource[];
-  visionPages: ExtractedPage[];
+  /** Pages OCR transcribed. Reported on the card; this model is never shown them as images. */
+  transcribedPages: readonly number[];
   totalPages: number;
 }
 
@@ -247,36 +248,19 @@ export async function runQuick({
     : { text: "", truncated: false };
 
   const usage: Usage = { input: 0, output: 0 };
-  const images: { page: number; url: string }[] = [];
-
-  if (plan.visionPages.length) {
-    onStage({
-      status: "vision",
-      detail: `reading ${plan.visionPages.length} page image${plan.visionPages.length === 1 ? "" : "s"}`,
-    });
-    const rendered = await mapBounded(plan.visionPages, VISION_CONCURRENCY, async (page) => ({
-      page: page.page,
-      png: await renderPagePng(file.path, page.page, signal),
-    }));
-    for (const { page, png } of rendered) {
-      images.push({ page, url: `data:image/png;base64,${png.toString("base64")}` });
-    }
-  }
 
   const header = [
     `FILE: ${file.name}`,
     `SOURCE PAGES: ${plan.totalPages}. Pages without provided content may be unreadable.`,
-    plan.visionPages.length
-      ? `Read from page images: ${plan.visionPages.map((page) => page.page).join(", ")}. Available text is below.`
+    plan.transcribedPages.length
+      ? `Transcribed from page images by OCR: ${plan.transcribedPages.join(", ")}. Their text is below with the rest.`
       : "Available page text is below.",
     "",
   ].join("\n");
 
+  // Text and nothing else. Transcription is the OCR stage's job (§4.3); a model asked to do both is
+  // the defect that lost two documents.
   const content: Array<Record<string, unknown>> = [{ type: "text", text: header + body.text }];
-  for (const image of images) {
-    content.push({ type: "text", text: `--- page ${image.page} (image) ---` });
-    content.push({ type: "image_url", image_url: { url: image.url, detail: "high" } });
-  }
 
   onStage({ status: "analyzing", detail: "flagging what the document discloses" });
 
@@ -333,15 +317,6 @@ export async function runQuick({
 
   const points = (parsed.points as unknown[]).map(normalizePoint).filter((point): point is Point => point !== null);
 
-  const pageTexts: PageText[] = Array.isArray(parsed.page_texts)
-    ? (parsed.page_texts as unknown[])
-        .map((entry) => {
-          const page = Number((entry as Record<string, unknown>)?.page);
-          return { page, text: str((entry as Record<string, unknown>)?.text) };
-        })
-        .filter((entry) => Number.isSafeInteger(entry.page) && entry.page > 0)
-    : [];
-
   const coverage = (parsed.coverage ?? {}) as { note?: unknown };
 
   return {
@@ -361,9 +336,8 @@ export async function runQuick({
           .join(" "),
       },
       points,
-      page_texts: pageTexts,
       mode: plan.mode,
-      vision_pages: plan.visionPages.map((page) => page.page),
+      vision_pages: [...plan.transcribedPages],
     },
     usage,
   };

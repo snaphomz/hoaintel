@@ -43,7 +43,7 @@ test("page coverage keeps native text and names every gap", () => {
   assert.equal(pages[0]?.text, "An assessment is due.", "a short page keeps its own text");
   assert.equal(pages[0]?.route, "native");
   assert.deepEqual(pages[0]?.flags, ["sparse_text_only"]);
-  assert.equal(pages[1]?.route, "vision");
+  assert.equal(pages[1]?.route, "ocr");
   assert.equal(pages[1]?.nativeText, "");
   assert.equal(pages[2]?.route, "empty");
 
@@ -52,6 +52,8 @@ test("page coverage keeps native text and names every gap", () => {
     pages_read: 2,
     unread_pages: [3],
     sparse_pages: [1],
+    failed_pages: [],
+    not_attempted_pages: [],
   });
 });
 
@@ -60,7 +62,7 @@ test("a page with both a text layer and a transcription keeps the layer for chec
     [{ page: 4, text: "Recorded 1979.", chars: 14 }],
     new Map([[4, "Recorded 1979, transcribed."]]),
   );
-  assert.equal(pages[0]?.route, "vision");
+  assert.equal(pages[0]?.route, "ocr");
   assert.equal(pages[0]?.nativeText, "Recorded 1979.");
   assert.match(pages[0]?.text ?? "", /Page image transcription:/);
 });
@@ -78,7 +80,7 @@ test("packet coverage marks a packet partial and reports exclusions", () => {
 
 test("a scanned document is read from its middle, in page order", () => {
   const pages = Array.from({ length: 100 }, (_, index) => ({ page: index + 1, text: "", chars: 0 }));
-  const plan = classify(pages, { maxVisionPages: 10, mixedVisionPages: 0 });
+  const plan = classify(pages, { ocrPages: 10, mixedVisionPages: 0 });
 
   assert.equal(plan.mode, "vision");
   assert.deepEqual(
@@ -95,9 +97,9 @@ test("a mixed document sends no page images unless asked", () => {
     { page: 3, text: "", chars: 0 },
   ];
 
-  assert.deepEqual(classify(pages, { maxVisionPages: 10, mixedVisionPages: 0 }).visionPages, [], "no images by default");
+  assert.deepEqual(classify(pages, { ocrPages: 10, mixedVisionPages: 0 }).visionPages, [], "nothing to OCR by default");
   assert.deepEqual(
-    classify(pages, { maxVisionPages: 10, mixedVisionPages: 2 }).visionPages.map((page) => page.page),
+    classify(pages, { ocrPages: 10, mixedVisionPages: 2 }).visionPages.map((page) => page.page),
     [1, 3],
     "the two sparse pages, in page order",
   );
@@ -120,7 +122,7 @@ test("an update whose ETag went stale is refused, not merged", async () => {
 
   // A writer holding the old ETag must not win.
   await assert.rejects(
-    () => store.put("u1/jobs/job-1/status.json", { ...stale!.state, status: "failed" }, { ifMatch: stale!.etag }),
+    () => store.put("jobs/u1/job-1/status.json", { ...stale!.state, status: "failed" }, { ifMatch: stale!.etag }),
     Conflict,
   );
   const now = await readState(store, "u1", "job-1");
@@ -246,19 +248,38 @@ test("a few scanned pages in a text packet still reach the review", () => {
   const mixed = {
     filename: "reserve.pdf",
     pages: [
-      { page: 1, text: "x".repeat(400) },
-      { page: 2, text: "" },
-      { page: 3, text: "x".repeat(400) },
-      { page: 4, text: "short" },
+      { page: 1, text: "x".repeat(400), flags: [] },
+      { page: 2, text: "", flags: ["no_readable_text"] },
+      { page: 3, text: "x".repeat(400), flags: [] },
+      // Sparse, but it does carry text, and the flag is what says the text is not enough.
+      { page: 4, text: "short", flags: ["sparse_text_only"] },
     ],
   };
   const chosen = chooseReviewPages([mixed]);
-  assert.deepEqual(chosen.map((entry) => entry.page).sort((a, b) => a - b), [2, 4], "the two sparse pages");
+  assert.deepEqual(chosen.map((entry) => entry.page).sort((a, b) => a - b), [2, 4], "the two pages with no usable text");
+
+  // A page the OCR transcribed is never a candidate: re-reading it would pay twice and weaken the
+  // citation status it already earned.
+  const read = {
+    filename: "reserve.pdf",
+    pages: [
+      { page: 1, text: "x".repeat(400), flags: [] },
+      { page: 2, text: "Transcribed from the scan.", flags: [] },
+    ],
+  };
+  assert.deepEqual(chooseReviewPages([read]), [], "a transcribed page needs no fallback image");
 });
 
 test("a page read by the review as an image cannot confirm its own quotations", () => {
   const page = { page: 7, text: "", route: "empty" as const, flags: [], nativeText: "", imageRead: true };
   assert.equal(citationStatus({ page: 7, quote: "A special assessment of $18,000 is due." }, page), "image_unconfirmed");
+
+  const transcribed = { page: 7, text: "A special assessment of $18,000 is due.", route: "ocr" as const, flags: [], nativeText: "" };
+  assert.equal(
+    citationStatus({ page: 7, quote: "A special assessment of $18,000 is due." }, transcribed),
+    "ocr_unconfirmed",
+    "a transcription is real evidence and is still not the PDF's own text",
+  );
 
   const checked = { page: 7, text: "Anything", route: "native" as const, flags: [], nativeText: "A special assessment of $18,000 is due.", imageRead: true };
   assert.equal(citationStatus({ page: 7, quote: "A special assessment of $18,000 is due." }, checked), "matched", "a real text layer still wins");
@@ -272,11 +293,11 @@ test("citation status distinguishes a match, a miss, an image and a short quote"
     flags: [],
     nativeText: "The monthly assessment is $325.",
   };
-  const vision: PageSource = { page: 8, text: "Read from an image.", route: "vision", flags: [], nativeText: "" };
+  const vision: PageSource = { page: 8, text: "", route: "empty", flags: [], nativeText: "", imageRead: true };
 
   assert.equal(citationStatus({ quote: "monthly assessment is $325", page: 7 }, native), "matched");
   assert.equal(citationStatus({ quote: "a different sentence entirely", page: 7 }, native), "not_matched");
-  assert.equal(citationStatus({ quote: "Read from an image", page: 8 }, vision), "image_unconfirmed");
+  assert.equal(citationStatus({ quote: "a sentence from an image", page: 8 }, vision), "image_unconfirmed");
   assert.equal(citationStatus({ quote: "short", page: 7 }, native), "missing");
   assert.equal(citationStatus({ quote: "the monthly assessment is $325", page: 99 }, undefined), "missing");
 });
@@ -287,7 +308,7 @@ test("verify counts citations and reports them per finding", () => {
       filename: "sample.pdf",
       pages: [
         { page: 1, text: "An assessment is due.", route: "native", flags: [], nativeText: "An assessment is due." },
-        { page: 2, text: "Insurance certificate found by image.", route: "vision", flags: [], nativeText: "" },
+        { page: 2, text: "Insurance certificate found by image.", route: "ocr", flags: [], nativeText: "" },
       ],
     },
   ];
@@ -308,9 +329,12 @@ test("verify counts citations and reports them per finding", () => {
   assert.equal(citations.findings[0]?.total, 0);
   assert.equal(citations.findings[1]?.total, 2);
   assert.equal(citations.findings[1]?.matched, 1);
-  assert.equal(citations.findings[1]?.imageUnconfirmed, 1);
+  assert.equal(citations.findings[1]?.ocrUnconfirmed, 1, "read by the OCR stage, not by the text layer");
+  assert.equal(citations.findings[1]?.imageUnconfirmed, 0);
   assert.equal(citations.confirmed, 1);
-  assert.equal(citations.visionItems.length, 1);
+  assert.equal(citations.ocrUnconfirmed, 1);
+  assert.equal(citations.ocrItems.length, 1);
+  assert.equal(citations.visionItems.length, 0, "nothing here was left to an image");
 });
 
 test("the key scanner follows top-level keys across chunks", () => {
@@ -448,7 +472,7 @@ test("the S3 emitter writes the review and nothing per point", async () => {
 
   emitter.point(0, 0, { title: "x" } as never);
   await emitter.flush();
-  assert.equal(await store.get("u1/jobs/job-1/cards/document-00.json"), null, "a point writes nothing");
+  assert.equal(await store.get("jobs/u1/job-1/cards/document-00.json"), null, "a point writes nothing");
 
   emitter.reviewStarted();
   emitter.section("findings");

@@ -1,0 +1,8 @@
+{
+  "app": "npx tsx infra/bin/app.ts",
+  "output": "infra/cdk.out",
+  "versionReporting": false,
+  "context": {
+    "@aws-cdk/aws-lambda:recognizeVersionProps": true
+  }
+}

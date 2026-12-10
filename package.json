@@ -14,7 +14,12 @@
     "dev:web": "vite",
     "start": "node dist/server/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit && tsc -p tsconfig.scripts.json",
-    "smoke": "tsx scripts/smoke.ts"
+    "smoke": "tsx scripts/smoke.ts",
+    "infra:stage": "bash infra/stage.sh",
+    "infra:synth": "npm run infra:stage && cdk synth --quiet",
+    "infra:deploy": "npm run infra:stage && cdk deploy --require-approval never",
+    "infra:destroy": "cdk destroy --require-approval never",
+    "deploy:web": "npm run build:web && tsx scripts/upload-static.ts"
   },
   "repository": {
     "type": "git",
@@ -30,8 +35,11 @@
   "homepage": "https://github.com/snaphomz/hoaintel#readme",
   "private": "true",
   "dependencies": {
+    "@aws-sdk/client-lambda": "^3.1188.0",
     "@aws-sdk/client-s3": "^3.1188.0",
+    "@aws-sdk/client-ssm": "^3.1188.0",
     "@aws-sdk/s3-presigned-post": "^3.1188.0",
+    "@aws-sdk/s3-request-presigner": "^3.1188.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
@@ -40,6 +48,9 @@
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "aws-cdk": "^2.1149.0",
+    "aws-cdk-lib": "^2.278.0",
+    "constructs": "^10.8.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vite": "^8.4.2"

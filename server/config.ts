@@ -98,9 +98,17 @@ export const config = {
   maxFile: 12 * 1024 * 1024,
   maxFiles: 8,
   maxPages: limit("MAX_PAGES_PER_FILE", 400),
-  docTimeoutMs: limit("DOC_TIMEOUT_MS", 45_000, 1, 3_600_000),
+  // Extraction, four OCR waves and the analysis. §6 of the design carries the arithmetic: 45 s was
+  // one fast call and is not a document any more.
+  docTimeoutMs: limit("DOC_TIMEOUT_MS", 300_000, 1, 3_600_000),
   mixedVisionPages: limit("MIXED_VISION_PAGES", 0, 0, 30),
-  maxVisionPages: limit("MAX_VISION_PAGES", 10, 0, 30),
+  /** Pages OCR may transcribe per document. Bounds both image spend and the worker's time budget. */
+  ocrPagesPerDocument: limit("OCR_PAGES_PER_DOCUMENT", 10, 0, 30),
+  ocrConcurrency: limit("OCR_CONCURRENCY", 3, 1, 10),
+  // Measured on a dense scanned page: about 50 s at detail high. 30 s failed a legible page.
+  ocrTimeoutMs: limit("OCR_TIMEOUT_MS", 90_000, 1_000, 300_000),
+  ocrRetries: limit("OCR_RETRIES", 1, 0, 3),
+  ocrMaxTokens: limit("OCR_MAX_TOKENS", 4_000, 256, 16_000),
   /** Pages the packet review may read as images, per document and across the packet. */
   deepVisionPages: limit("DEEP_VISION_PAGES", 40, 0, 400),
   deepVisionPagesTotal: limit("DEEP_VISION_PAGES_TOTAL", 80, 0, 800),
@@ -108,8 +116,12 @@ export const config = {
   quickTimeoutMs: limit("QUICK_TIMEOUT_MS", 120_000),
   deepMaxChars: limit("DEEP_MAX_CHARS", 800_000),
   deepMaxTokens: limit("DEEP_MAX_TOKENS", 25_000),
-  deepTimeoutMs: limit("DEEP_TIMEOUT_MS", 900_000, 60_000, 3_600_000),
+  // Well inside the 840 s worker budget: a deep call that outlived it would be killed without
+  // a checkpoint, which is the one failure the design cannot resume from.
+  deepTimeoutMs: limit("DEEP_TIMEOUT_MS", 600_000, 60_000, 3_600_000),
   pageDpi: limit("PAGE_DPI", 140, 36, 600),
+  /** How much of a page image the model is asked to look at. `high` measured 25,515 tokens, `low` 2,847. */
+  ocrImageDetail: detailOf(process.env.OCR_IMAGE_DETAIL),
   pageViewDpi: limit("PAGE_VIEW_DPI", 120, 36, 600),
 
   maxActiveJobs: limit("MAX_ACTIVE_JOBS", 3),
@@ -123,6 +135,15 @@ export const config = {
   quickModel: process.env.QUICK_MODEL ?? (useGateway ? "openai/gpt-6.2-sol" : "gpt-4o-mini"),
   deepModel: useGateway ? "anthropic/claude-haiku-5.5" : (process.env.DEEP_MODEL ?? "claude-sonnet-5-5"),
 };
+
+/** Only the two values the provider understands. */
+function detailOf(raw: string | undefined): "high" | "low" | "auto" {
+  const value = (raw ?? "high").trim().toLowerCase();
+  if (value !== "high" && value !== "low" && value !== "auto") {
+    throw new Error("OCR_IMAGE_DETAIL must be high, low or auto");
+  }
+  return value;
+}
 
 export const apiKeys = {
   openai: (): string | undefined =>

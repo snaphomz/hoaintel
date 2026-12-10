@@ -10,7 +10,7 @@ import type { Emitter } from "./emitter.js";
 import type { ObjectStore } from "./store.js";
 import { readState, updateState, writeCard, type JobStatus } from "./job-state.js";
 
-export const reviewKey = (userId: string, jobId: string): string => `${userId}/jobs/${jobId}/review/review.json`;
+export const reviewKey = (userId: string, jobId: string): string => `jobs/${userId}/${jobId}/review/review.json`;
 
 interface Buffered {
   status?: JobStatus;

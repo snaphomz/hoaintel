@@ -7,15 +7,18 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { jobs, processOne, pump, type Job, type JobFile } from "./jobs.js";
+import { jobs, processOne, pump, type DocumentDeps, type Job, type JobFile } from "./jobs.js";
 import {
   manifestKey,
   readCard,
+  readOcr,
   readState,
   shouldProcess,
   writeExtracted,
+  writeOcr,
   markerKey,
 } from "./job-state.js";
+import type { OcrRecord } from "./ocr.js";
 import type { ObjectStore } from "./store.js";
 import type { Emitter } from "./emitter.js";
 
@@ -104,7 +107,7 @@ async function downloadInputs(options: RunJobOptions, job: Job): Promise<void> {
   await mkdir(join(options.dir, "input"), { recursive: true });
   for (const file of job.files) {
     if (file.status === "ready") continue;
-    const key = `${options.userId}/jobs/${options.jobId}/inputs/document-${String(file.index).padStart(2, "0")}.pdf`;
+    const key = `jobs/${options.userId}/${options.jobId}/inputs/document-${String(file.index).padStart(2, "0")}.pdf`;
     const bytes = await options.store.getBytes(key);
     if (!bytes) {
       file.status = "error";
@@ -161,9 +164,22 @@ export async function runJob(options: RunJobOptions): Promise<RunJobResult> {
   }
 }
 
+/**
+ * The OCR checkpoint, bound to one document. Passed into the pipeline so the pipeline itself never
+ * learns about S3 — the local server runs it with no store at all.
+ */
+function ocrDeps(options: RunJobOptions, file: JobFile): DocumentDeps {
+  return {
+    ocr: {
+      read: () => readOcr<OcrRecord>(options.store, options.userId, options.jobId, file.index),
+      write: (record) => writeOcr(options.store, options.userId, options.jobId, file.index, record),
+    },
+  };
+}
+
 /** One document, with its card written by the emitter and its input removed afterwards. */
 async function processDocument(options: RunJobOptions, job: Job, file: JobFile): Promise<void> {
-  await processOne(job, file);
+  await processOne(job, file, ocrDeps(options, file));
   // The page text is durable before any model is paid for, which is why a failed quick pass still
   // feeds the review.
   await writeExtracted(options.store, options.userId, options.jobId, file.index, file.document?.pages ?? []);
@@ -183,7 +199,7 @@ async function uploadReport(options: RunJobOptions, job: Job): Promise<void> {
   const path = job.deep.export?.path;
   if (!path) return;
   const bytes = await readFile(path);
-  await options.store.putBytes(`${options.userId}/jobs/${options.jobId}/exports/final-report.pdf`, bytes, "application/pdf");
+  await options.store.putBytes(`jobs/${options.userId}/${options.jobId}/exports/final-report.pdf`, bytes, "application/pdf");
 }
 
 /** Write the concurrency marker the sweeper lists, and delete it at the end. */

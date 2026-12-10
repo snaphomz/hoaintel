@@ -10,7 +10,12 @@ export type DocStatus =
   | "ready"
   | "error";
 
-export type CitationStatus = "matched" | "image_unconfirmed" | "not_matched" | "missing";
+export type CitationStatus =
+  | "matched"
+  | "ocr_unconfirmed"
+  | "image_unconfirmed"
+  | "not_matched"
+  | "missing";
 
 export interface Figure {
   label: string;

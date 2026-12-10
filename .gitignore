@@ -10,3 +10,8 @@ runs/
 # container
 __pycache__/
 *.pyc
+
+# cdk
+infra/build/
+infra/cdk.out/
+cdk.out/

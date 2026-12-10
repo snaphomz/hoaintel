@@ -109,7 +109,7 @@ export function createController(deps: ControllerDeps) {
 
       const uploads: UploadDescriptor[] = [];
       for (const file of manifest.files) {
-        const key = `${userId}/jobs/${jobId}/inputs/document-${String(file.index).padStart(2, "0")}.pdf`;
+        const key = `jobs/${userId}/${jobId}/inputs/document-${String(file.index).padStart(2, "0")}.pdf`;
         uploads.push(await deps.signUpload(key, file.size));
       }
       return json(res, 201, { jobId, uploads });
@@ -131,7 +131,7 @@ export function createController(deps: ControllerDeps) {
       const manifest = await deps.store.get<{ files: { index: number; name: string }[] }>(manifestKey(userId, jobId));
       const missing: number[] = [];
       for (const file of manifest?.value.files ?? []) {
-        const key = `${userId}/jobs/${jobId}/inputs/document-${String(file.index).padStart(2, "0")}.pdf`;
+        const key = `jobs/${userId}/${jobId}/inputs/document-${String(file.index).padStart(2, "0")}.pdf`;
         const bytes = await deps.store.getBytes(key);
         if (!bytes || Buffer.from(bytes.subarray(0, 5)).toString("latin1") !== "%PDF-") missing.push(file.index);
       }
@@ -191,13 +191,13 @@ export function createController(deps: ControllerDeps) {
     }
 
     if (req.method === "GET" && rest === "review") {
-      const review = await deps.store.get(`${userId}/jobs/${jobId}/review/review.json`);
+      const review = await deps.store.get(`jobs/${userId}/${jobId}/review/review.json`);
       if (!review) return json(res, 404, { error: "The review is not ready" });
       return json(res, 200, review.value);
     }
 
     if (req.method === "GET" && rest === "report") {
-      const url2 = await deps.signDownload(`${userId}/jobs/${jobId}/exports/final-report.pdf`);
+      const url2 = await deps.signDownload(`jobs/${userId}/${jobId}/exports/final-report.pdf`);
       res.writeHead(302, { location: url2 });
       return void res.end();
     }

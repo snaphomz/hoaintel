@@ -26,20 +26,25 @@ export interface JobState {
   error?: string;
   leaseId?: string;
   leaseUntil?: number;
+  /** How many times this job has handed itself another invocation. Bounded by MAX_RESUMES. */
+  resumes?: number;
 }
 
 export const LEASE_TTL_MS = 90_000;
 
 const pad = (index: number): string => String(index).padStart(2, "0");
 
-export const statusKey = (userId: string, jobId: string): string => `${userId}/jobs/${jobId}/status.json`;
-export const manifestKey = (userId: string, jobId: string): string => `${userId}/jobs/${jobId}/manifest.json`;
+export const statusKey = (userId: string, jobId: string): string => `jobs/${userId}/${jobId}/status.json`;
+export const manifestKey = (userId: string, jobId: string): string => `jobs/${userId}/${jobId}/manifest.json`;
 export const inputKey = (userId: string, jobId: string, index: number): string =>
-  `${userId}/jobs/${jobId}/inputs/document-${pad(index)}.pdf`;
+  `jobs/${userId}/${jobId}/inputs/document-${pad(index)}.pdf`;
 export const extractedKey = (userId: string, jobId: string, index: number): string =>
-  `${userId}/jobs/${jobId}/extracted/document-${pad(index)}.json`;
+  `jobs/${userId}/${jobId}/extracted/document-${pad(index)}.json`;
+/** The OCR checkpoint. Written after every page, so a failed analysis never repeats a transcription. */
+export const ocrKey = (userId: string, jobId: string, index: number): string =>
+  `jobs/${userId}/${jobId}/ocr/document-${pad(index)}.json`;
 export const cardKey = (userId: string, jobId: string, index: number): string =>
-  `${userId}/jobs/${jobId}/cards/document-${pad(index)}.json`;
+  `jobs/${userId}/${jobId}/cards/document-${pad(index)}.json`;
 export const markerKey = (jobId: string): string => `_index/running/${jobId}.json`;
 
 export interface CardRecord {
@@ -201,6 +206,23 @@ export async function readExtracted<T = unknown>(
 ): Promise<T | null> {
   const found = await store.get<{ index: number; pages: T }>(extractedKey(userId, jobId, index));
   return found?.value.pages ?? null;
+}
+
+// --------------------------------------------------------------------- ocr
+
+export async function readOcr<T = unknown>(store: ObjectStore, userId: string, jobId: string, index: number): Promise<T | null> {
+  const found = await store.get<{ index: number; record: T }>(ocrKey(userId, jobId, index));
+  return found?.value.record ?? null;
+}
+
+/**
+ * Written after every page settles, merged into what is there.
+ *
+ * Every write is a whole-object put, so the last writer wins. There is exactly one writer (the lease),
+ * and `runOcr` serialises its own writes, so a snapshot can never be older than the one before it.
+ */
+export async function writeOcr(store: ObjectStore, userId: string, jobId: string, index: number, record: unknown): Promise<void> {
+  await store.put(ocrKey(userId, jobId, index), { index, record });
 }
 
 // -------------------------------------------------------------- checkpoints

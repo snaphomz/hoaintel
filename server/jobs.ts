@@ -14,6 +14,7 @@ import { documentPages, packetCoverage, pageCoverage } from "./coverage.js";
 import { citationStatus, runDeep, verify } from "./deep.js";
 import { classify, extractPageTexts, pdfInfo, renderPagePng } from "./extract.js";
 import { renderBuyerPdf, writeRunDirectory } from "./exporter.js";
+import { failedOf, notAttemptedOf, runOcr, transcriptsOf, type OcrRecord } from "./ocr.js";
 import { runQuick } from "./quick.js";
 import { mapBounded, round, safeName, sseFrame, withRetry } from "./util.js";
 import type {
@@ -164,7 +165,9 @@ function setStatus(job: Job, file: JobFile, status: DocStatus, detail?: string):
 
 function storeDocument(file: JobFile, pages: ReturnType<typeof documentPages>): void {
   file.coverage = pageCoverage(pages);
-  file.document = pages.some((page) => page.text) ? { filename: file.name, pages } : null;
+  // A document the OCR could not read is still a document: its card states which pages failed and the
+  // review falls back to their images. Only a PDF with no pages at all is not a document (§4.5).
+  file.document = pages.length ? { filename: file.name, pages } : null;
 }
 
 export function failDocument(job: Job, file: JobFile, message: string): void {
@@ -178,12 +181,29 @@ export function failDocument(job: Job, file: JobFile, message: string): void {
   });
 }
 
-export async function processOne(job: Job, file: JobFile): Promise<void> {
+/** Where the OCR checkpoint lives. Absent on the local server, which has no object store. */
+export interface DocumentDeps {
+  ocr?: {
+    read: () => Promise<OcrRecord | null>;
+    write: (record: OcrRecord) => Promise<void>;
+  };
+}
+
+/**
+ * One document, in three stages: extract, OCR, analyse.
+ *
+ * Each stage leaves its output behind before the next one starts, so a failure in the analysis never
+ * costs a transcription and a failure anywhere leaves the text that was already read. The stages are
+ * separate because a model asked to transcribe and analyse in one call returned the analysis and no
+ * transcription, and the document was lost (§4.3).
+ */
+export async function processOne(job: Job, file: JobFile, deps: DocumentDeps = {}): Promise<void> {
   const started = performance.now();
   const signal = AbortSignal.timeout(config.docTimeoutMs);
-  let quickStarted = false;
+  let stage: "extract" | "ocr" | "analyse" = "extract";
 
   try {
+    // ---- 1. extraction: the PDF's own text layer, which is also what quotations are checked against
     setStatus(job, file, "extracting", "reading the text layer");
     const info = await pdfInfo(file.path as string, signal);
     if (info.pages > config.maxPages) {
@@ -198,43 +218,85 @@ export async function processOne(job: Job, file: JobFile): Promise<void> {
       text,
       chars: text.replace(/\s/g, "").length,
     }));
-    storeDocument(file, documentPages(pages));
-
-    const plan = classify(pages);
-    const visionPages = plan.visionPages;
-
-    const { result, usage } = await runQuick({
-      apiKey: job.apiKeyOverride ?? apiKeys.openai(),
-      useGateway: config.useGateway,
-      model: config.quickModel,
-      file: { index: file.index, name: file.name, path: file.path as string },
-      plan: {
-        mode: plan.mode,
-        textPages: documentPages(pages).filter((page) => page.text),
-        totalPages: pages.length,
-        visionPages,
-      },
-      signal,
-      onStage: ({ status, detail }) => {
-        quickStarted = true;
-        setStatus(job, file, status, detail);
-      },
-      onPoint: (point, index) => job.emitter.point(file.index, index, point),
-    });
-    signal.throwIfAborted();
-
-    const sentImages = new Set(visionPages.map(({ page }) => page));
-    const vision = new Map(
-      (result.page_texts ?? [])
-        .filter(({ page }) => sentImages.has(page))
-        .map(({ page, text }) => [page, text]),
-    );
-    const sources = documentPages(pages, vision);
-    storeDocument(file, sources);
-    if (!file.document) {
-      failDocument(job, file, "No readable text could be recovered.");
+    if (!pages.length) {
+      file.coverage = pageCoverage([]);
+      failDocument(job, file, "The PDF has no readable pages.");
       return;
     }
+    // The text is durable before any model is asked anything, which is why a failed analysis still
+    // feeds the review.
+    storeDocument(file, documentPages(pages));
+
+    // ---- 2. OCR: the pages with no text layer, one page per request, checkpointed per page
+    stage = "ocr";
+    const plan = classify(pages);
+    const wanted = plan.visionPages.map((page) => page.page);
+    let record = deps.ocr ? await deps.ocr.read() : null;
+    if (wanted.length) {
+      setStatus(job, file, "vision", `reading ${wanted.length} page image${wanted.length === 1 ? "" : "s"}`);
+      record = await runOcr({
+        apiKey: job.apiKeyOverride ?? apiKeys.openai(),
+        useGateway: config.useGateway,
+        model: config.quickModel,
+        path: file.path as string,
+        name: file.name,
+        pages: wanted,
+        existing: record,
+        signal,
+        onStage: (detail) => setStatus(job, file, "vision", detail),
+        ...(deps.ocr ? { onProgress: deps.ocr.write } : {}),
+      });
+    }
+
+    const transcripts = transcriptsOf(record);
+    const sources = documentPages(pages, transcripts, {
+      failed: failedOf(record),
+      notAttempted: notAttemptedOf(record),
+    });
+    storeDocument(file, sources);
+    const ocrUsage = record?.usage ?? { input: 0, output: 0 };
+
+    // ---- 3. analysis: text only, and skipped when there is no text to analyse
+    stage = "analyse";
+    const readable = sources.filter((page) => page.text);
+    let result: QuickResult;
+    let usage: Usage;
+    if (!readable.length) {
+      // No text anywhere: the card still exists, names the pages, and costs no model call.
+      result = {
+        title: file.name,
+        document_type: "other",
+        association: "",
+        period: "",
+        coverage: { note: "No text could be read from this document. Its pages are listed in the coverage." },
+        points: [],
+        mode: "vision",
+        vision_pages: [...transcripts.keys()],
+      };
+      usage = { ...ocrUsage };
+    } else {
+      const answer = await runQuick({
+        apiKey: job.apiKeyOverride ?? apiKeys.openai(),
+        useGateway: config.useGateway,
+        model: config.quickModel,
+        file: { index: file.index, name: file.name, path: file.path as string },
+        plan: {
+          mode: plan.mode,
+          textPages: readable,
+          transcribedPages: [...transcripts.keys()],
+          totalPages: pages.length,
+        },
+        signal,
+        onStage: ({ status, detail }) => setStatus(job, file, status, detail),
+        onPoint: (point, index) => job.emitter.point(file.index, index, point),
+      });
+      result = answer.result;
+      usage = {
+        input: answer.usage.input + ocrUsage.input,
+        output: answer.usage.output + ocrUsage.output,
+      };
+    }
+    signal.throwIfAborted();
 
     result.coverage = { ...result.coverage, ...file.coverage };
     result.points = result.points.map((point) => ({
@@ -242,8 +304,6 @@ export async function processOne(job: Job, file: JobFile): Promise<void> {
       citation: citationStatus(point, sources[(point.page ?? 0) - 1]),
     }));
 
-    // The source text stays on the server and is available through the page viewer.
-    delete result.page_texts;
     file.result = result;
     file.usage = usage;
     file.timings = { totalMs: round(performance.now() - started) };
@@ -257,21 +317,23 @@ export async function processOne(job: Job, file: JobFile): Promise<void> {
   } catch {
     const message = signal.aborted
       ? "This document reached its processing deadline."
-      : file.document || quickStarted
-        ? "The quick review could not be completed."
-        : "The PDF could not be read.";
+      : stage === "extract"
+        ? "The PDF could not be read."
+        : stage === "ocr"
+          ? "The page images could not be read."
+          : "The quick review could not be completed.";
     failDocument(job, file, message);
   }
 }
 
-export async function pump(job: Job): Promise<void> {
+export async function pump(job: Job, deps: DocumentDeps = {}): Promise<void> {
   if (job.pumping) return;
   job.pumping = true;
   try {
     for (;;) {
       const next = job.files.find((file) => file.status === "queued");
       if (!next) break;
-      await processOne(job, next);
+      await processOne(job, next, deps);
     }
     if (job.sealed && job.files.every((file) => file.status === "ready" || file.status === "error")) {
       await startDeep(job);

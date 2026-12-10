@@ -96,8 +96,8 @@ test("an upload creates the job, the manifest and one signed POST per file", asy
 
   assert.equal(reply.status, 201);
   assert.equal(reply.body.uploads.length, 2);
-  assert.match(reply.body.uploads[0].key, /^u1\/jobs\/[a-f0-9-]{36}\/inputs\/document-00\.pdf$/);
-  assert.ok(await store.get(`u1/jobs/${reply.body.jobId}/manifest.json`), "the manifest is written");
+  assert.match(reply.body.uploads[0].key, /^jobs\/u1\/[a-f0-9-]{36}\/inputs\/document-00\.pdf$/);
+  assert.ok(await store.get(`jobs/u1/${reply.body.jobId}/manifest.json`), "the manifest is written");
   assert.equal((await store.get<{ status: string }>(statusKey("u1", reply.body.jobId)))?.value.status, "uploading");
 });
 
@@ -121,7 +121,7 @@ test("seal reports the files that never arrived and still starts the worker", as
 test("seal refuses a file that is not a PDF", async () => {
   const { call, store } = await seeded();
   const { body } = await call("POST", "/api/uploads", { body: upload(1) });
-  await store.putBytes(`u1/jobs/${body.jobId}/inputs/document-00.pdf`, new TextEncoder().encode("<html>nope</html>"), "application/pdf");
+  await store.putBytes(`jobs/u1/${body.jobId}/inputs/document-00.pdf`, new TextEncoder().encode("<html>nope</html>"), "application/pdf");
 
   const sealed = await call("POST", `/api/jobs/${body.jobId}/seal`);
   assert.deepEqual(sealed.body.missing, [0], "the five-byte check rejects it");
@@ -162,9 +162,9 @@ test("cards, the review and the report are served from the store", async () => {
   assert.equal((await call("GET", `/api/jobs/${jobId}/cards/0`)).status, 404, "no card yet");
   assert.equal((await call("GET", `/api/jobs/${jobId}/review`)).status, 404, "no review yet");
 
-  await store.put(`u1/jobs/${jobId}/cards/document-00.json`, { index: 0, status: "ready", payload: {} });
-  await store.put(`u1/jobs/${jobId}/review/review.json`, { findings: [] });
-  await store.putBytes(`u1/jobs/${jobId}/exports/final-report.pdf`, new TextEncoder().encode("%PDF-1.4"), "application/pdf");
+  await store.put(`jobs/u1/${jobId}/cards/document-00.json`, { index: 0, status: "ready", payload: {} });
+  await store.put(`jobs/u1/${jobId}/review/review.json`, { findings: [] });
+  await store.putBytes(`jobs/u1/${jobId}/exports/final-report.pdf`, new TextEncoder().encode("%PDF-1.4"), "application/pdf");
 
   assert.equal((await call("GET", `/api/jobs/${jobId}/cards/0`)).status, 200);
   assert.equal((await call("GET", `/api/jobs/${jobId}/review`)).status, 200);

@@ -193,7 +193,11 @@ export function citationStatus(
   if (quote.length < 12 || !Number.isSafeInteger(source?.page) || !page) return "missing";
   const nativeText = page.nativeText || (page.route === "native" ? page.text : "");
   if (nativeText && normalizeCitation(nativeText).includes(quote)) return "matched";
-  if (page.route === "vision" || page.imageRead) return "image_unconfirmed";
+  // Read by the OCR stage but not by the page's own text layer: the quote is really there, and it is
+  // still not the PDF's word. `matched` stays reserved for the text layer (§4.5).
+  if (page.route === "ocr" && normalizeCitation(page.text).includes(quote)) return "ocr_unconfirmed";
+  // Shown to the review as an image and never transcribed: nothing to check against.
+  if (page.imageRead) return "image_unconfirmed";
   return "not_matched";
 }
 
@@ -203,6 +207,7 @@ export function verify(report: ReviewReport, documents: readonly DocumentSource[
   );
   const items: CitationItem[] = [];
   const visionItems: VisionCitation[] = [];
+  const ocrItems: VisionCitation[] = [];
   const sourceStatus = (source: { filename?: unknown; page?: unknown; quote?: unknown } | undefined): CitationStatus =>
     citationStatus(source, byName.get(String(source?.filename))?.get(Number(source?.page)));
 
@@ -222,7 +227,9 @@ export function verify(report: ReviewReport, documents: readonly DocumentSource[
       };
       const page = byName.get(record.filename)?.get(record.page);
       const status = citationStatus(record, page);
-      if (status === "image_unconfirmed" && page) {
+      if (status === "ocr_unconfirmed" && page) {
+        ocrItems.push({ ...record, route: page.route });
+      } else if (status === "image_unconfirmed" && page) {
         visionItems.push({ ...record, route: page.route });
       } else {
         items.push({ ...record, confirmed: status === "matched" });
@@ -241,6 +248,7 @@ export function verify(report: ReviewReport, documents: readonly DocumentSource[
     return {
       title: typeof entry.rule_title === "string" ? entry.rule_title : "Untitled finding",
       matched: statuses.filter((status) => status === "matched").length,
+      ocrUnconfirmed: statuses.filter((status) => status === "ocr_unconfirmed").length,
       imageUnconfirmed: statuses.filter((status) => status === "image_unconfirmed").length,
       total: evidence.length,
     };
@@ -249,6 +257,8 @@ export function verify(report: ReviewReport, documents: readonly DocumentSource[
   return {
     items,
     visionItems,
+    ocrItems,
+    ocrUnconfirmed: ocrItems.length,
     confirmed: items.filter((item) => item.confirmed).length,
     total: items.length,
     findings,
