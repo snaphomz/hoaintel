@@ -1,0 +1,45 @@
+{
+  "name": "hoaintel-stream-demo",
+  "version": "1.0.0",
+  "description": "Per-document cards while a full review is written in the background, on one machine, with no cloud services, no database and no auth.",
+  "directories": {
+    "lib": "lib"
+  },
+  "scripts": {
+    "test": "npm run build:server && node --test dist/server/*.test.js",
+    "build:server": "tsc -p tsconfig.json",
+    "build:web": "vite build",
+    "build": "npm run build:server && npm run build:web",
+    "dev:server": "tsx watch server/index.ts",
+    "dev:web": "vite",
+    "start": "node dist/server/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit && tsc -p tsconfig.scripts.json",
+    "smoke": "tsx scripts/smoke.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/snaphomz/hoaintel.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/snaphomz/hoaintel/issues"
+  },
+  "homepage": "https://github.com/snaphomz/hoaintel#readme",
+  "private": "true",
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  }
+}

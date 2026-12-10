@@ -3,5 +3,7 @@
 runs/
 .venv/
 node_modules/
+dist/
 *.log
 .git/
+.claude/

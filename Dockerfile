@@ -1,6 +1,18 @@
-# HOAintel progressive review demo.
-# Node runs the server; poppler does text and page rendering; Python renders the
-# 10-page buyer PDF with the pinned reportlab/pypdf/pydantic versions.
+# HOAIntel progressive review.
+# Node runs the server, poppler reads PDFs, Python renders the buyer PDF, and the
+# React client is compiled to static files. The server has no runtime npm deps.
+FROM node:24-bookworm-slim AS build
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY tsconfig.json vite.config.ts ./
+COPY server ./server
+COPY web ./web
+RUN npm run build
+
+
 FROM node:24-bookworm-slim
 
 RUN apt-get update \
@@ -16,13 +28,15 @@ RUN python3 -m venv /opt/exporter \
 
 ENV HOAINTEL_PYTHON=/opt/exporter/bin/python
 
-# Node server. No npm dependencies to install.
-COPY . .
+# Built server and client, the prompts the passes read, and the exporter.
+COPY --from=build /app/dist ./dist
+COPY export ./export
+COPY prompts ./prompts
 
-# Runs are written here. Mount a volume if you want them to survive restarts.
 RUN mkdir -p /app/runs && chown -R node:node /app/runs
 USER node
 
+# A non-loopback listener requires HOAINTEL_PROXY_SECRET and HOAINTEL_PUBLIC_ORIGIN.
 ENV HOST=0.0.0.0 \
     PORT=8080 \
     AI_PROVIDER=direct
@@ -31,4 +45,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
   CMD node -e "fetch('http://127.0.0.1:'+process.env.PORT+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
-CMD ["node", "server.mjs"]
+CMD ["node", "dist/server/index.js"]

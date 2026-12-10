@@ -1,0 +1,220 @@
+// Offline checks. Nothing here calls a model or touches the network.
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { IncomingMessage } from "node:http";
+
+import { accessPolicy } from "./access.js";
+import { documentPages, formatCoverage, packetCoverage, pageCoverage } from "./coverage.js";
+import { KeyScanner, citationStatus, firstJsonObject, verify } from "./deep.js";
+import { normalizePoint, PointScanner } from "./quick.js";
+import { lineRects, locateQuote } from "./snippet.js";
+import { mapBounded, safeName, truncateMiddle } from "./util.js";
+import type { DocumentSource, PageSource, ReviewReport } from "./types.js";
+
+const request = (headers: Record<string, string>): IncomingMessage =>
+  ({ headers }) as unknown as IncomingMessage;
+
+test("page coverage keeps native text and names every gap", () => {
+  const pages = documentPages(
+    [
+      { page: 1, text: "An assessment is due.", chars: 18 },
+      { page: 2, text: "", chars: 0 },
+      { page: 3, text: "", chars: 0 },
+    ],
+    new Map([[2, "Insurance certificate, read from the page image."]]),
+  );
+
+  assert.equal(pages[0]?.text, "An assessment is due.", "a short page keeps its own text");
+  assert.equal(pages[0]?.route, "native");
+  assert.deepEqual(pages[0]?.flags, ["sparse_text_only"]);
+  assert.equal(pages[1]?.route, "vision");
+  assert.equal(pages[1]?.nativeText, "");
+  assert.equal(pages[2]?.route, "empty");
+
+  assert.deepEqual(pageCoverage(pages), {
+    pages_total: 3,
+    pages_read: 2,
+    unread_pages: [3],
+    sparse_pages: [1],
+  });
+});
+
+test("a page with both a text layer and a transcription keeps the layer for checks", () => {
+  const pages = documentPages(
+    [{ page: 4, text: "Recorded 1979.", chars: 14 }],
+    new Map([[4, "Recorded 1979, transcribed."]]),
+  );
+  assert.equal(pages[0]?.route, "vision");
+  assert.equal(pages[0]?.nativeText, "Recorded 1979.");
+  assert.match(pages[0]?.text ?? "", /Page image transcription:/);
+});
+
+test("packet coverage marks a packet partial and reports exclusions", () => {
+  const coverage = packetCoverage([
+    { name: "rules.pdf", coverage: { pages_total: 10, pages_read: 10, unread_pages: [], sparse_pages: [] }, document: {} },
+    { name: "missing.pdf", error: "Upload failed" },
+  ]);
+  assert.equal(coverage.partial, true);
+  assert.equal(coverage.documents[0]?.error, null);
+  assert.equal(coverage.documents[1]?.error, "Upload failed");
+  assert.match(formatCoverage(coverage), /missing\.pdf: excluded \(Upload failed\)/);
+});
+
+test("citation status distinguishes a match, a miss, an image and a short quote", () => {
+  const native: PageSource = {
+    page: 7,
+    text: "The monthly assessment is $325.",
+    route: "native",
+    flags: [],
+    nativeText: "The monthly assessment is $325.",
+  };
+  const vision: PageSource = { page: 8, text: "Read from an image.", route: "vision", flags: [], nativeText: "" };
+
+  assert.equal(citationStatus({ quote: "monthly assessment is $325", page: 7 }, native), "matched");
+  assert.equal(citationStatus({ quote: "a different sentence entirely", page: 7 }, native), "not_matched");
+  assert.equal(citationStatus({ quote: "Read from an image", page: 8 }, vision), "image_unconfirmed");
+  assert.equal(citationStatus({ quote: "short", page: 7 }, native), "missing");
+  assert.equal(citationStatus({ quote: "the monthly assessment is $325", page: 99 }, undefined), "missing");
+});
+
+test("verify counts citations and reports them per finding", () => {
+  const documents: DocumentSource[] = [
+    {
+      filename: "sample.pdf",
+      pages: [
+        { page: 1, text: "An assessment is due.", route: "native", flags: [], nativeText: "An assessment is due." },
+        { page: 2, text: "Insurance certificate found by image.", route: "vision", flags: [], nativeText: "" },
+      ],
+    },
+  ];
+  const report = {
+    findings: [
+      { rule_title: "No evidence", evidence: [] },
+      {
+        rule_title: "Two sources",
+        evidence: [
+          { filename: "sample.pdf", page: 1, quote: "An assessment is due." },
+          { filename: "sample.pdf", page: 2, quote: "Insurance certificate found by image." },
+        ],
+      },
+    ],
+  } as unknown as ReviewReport;
+
+  const citations = verify(report, documents);
+  assert.equal(citations.findings[0]?.total, 0);
+  assert.equal(citations.findings[1]?.total, 2);
+  assert.equal(citations.findings[1]?.matched, 1);
+  assert.equal(citations.findings[1]?.imageUnconfirmed, 1);
+  assert.equal(citations.confirmed, 1);
+  assert.equal(citations.visionItems.length, 1);
+});
+
+test("the key scanner follows top-level keys across chunks", () => {
+  const scanner = new KeyScanner();
+  scanner.push('{"association": {"name": "Canyon Creek"}, "findings": [{"a": 1}], "lim');
+  const keys = scanner.push('itations": [], "packet": {}}');
+  assert.deepEqual(keys, ["association", "findings", "limitations", "packet"]);
+});
+
+test("firstJsonObject ignores a wrapped or fenced report", () => {
+  assert.equal(firstJsonObject('Here you go:\n```json\n{"a": {"b": 1}}\n```'), '{"a": {"b": 1}}');
+  assert.equal(firstJsonObject("no object here"), null);
+});
+
+test("the quote locator lands a wrapped passage and its line rectangles", () => {
+  const line = "the monthly assessment is three hundred and twenty five dollars".split(" ");
+  const words = line.map((text, index) => ({
+    x: index * 30,
+    y: index < 5 ? 100 : 116,
+    x2: index * 30 + 28,
+    y2: index < 5 ? 110 : 126,
+    text,
+  }));
+
+  const found = locateQuote(words, "monthly assessment is three hundred and twenty five dollars");
+  assert.ok(found, "a passage that wraps across lines is still found");
+  assert.equal(found?.matchedWords, 9);
+  assert.equal(lineRects(found?.matches ?? []).length, 2);
+
+  assert.equal(locateQuote(words, "the monthly"), null, "two words are not evidence of a passage");
+});
+
+test("normalizePoint fills safe defaults and rejects an empty point", () => {
+  assert.equal(normalizePoint({}), null);
+  const point = normalizePoint({
+    title: "Special assessment",
+    summary: "A one-off charge.",
+    page: 4,
+    quote: "Special assessment: $18,000 per unit.",
+    is_red_flag: true,
+    category: "nonsense",
+    severity: "nonsense",
+  });
+  assert.equal(point?.category, "governance");
+  assert.equal(point?.severity, "medium");
+  assert.equal(point?.page, 4);
+  assert.equal(normalizePoint({ title: "x", summary: "y", page: 2.5 })?.page, null);
+});
+
+test("the point scanner emits only closed objects", () => {
+  const scanner = new PointScanner();
+  const early = scanner.push('{"points": [{"title": "One", "summary": "first"}, {"title": "Tw');
+  assert.equal(early.length, 1);
+  assert.equal(early[0]?.point.title, "One");
+
+  const late = scanner.push('o", "summary": "second"}]}');
+  assert.equal(late.length, 1);
+  assert.equal(late[0]?.index, 1);
+  assert.equal(late[0]?.point.title, "Two");
+});
+
+test("the access policy refuses an open non-loopback listener", () => {
+  assert.throws(() => accessPolicy("0.0.0.0", {}), /non-loopback/);
+
+  const open = accessPolicy("127.0.0.1", {});
+  assert.equal(open.requestOwner(request({}), new URL("http://127.0.0.1:8099/api/jobs")), "local");
+  assert.equal(open.requestOwner(request({}), new URL("http://192.168.1.9:8099/")), null);
+});
+
+test("the access policy requires the secret and a well-formed origin", () => {
+  assert.throws(() => accessPolicy("0.0.0.0", { HOAINTEL_PROXY_SECRET: "short" }), /at least 32/);
+
+  const secret = "s".repeat(40);
+  const policy = accessPolicy("0.0.0.0", {
+    HOAINTEL_PROXY_SECRET: secret,
+    HOAINTEL_PUBLIC_ORIGIN: "https://review.example.com",
+  });
+  const url = new URL("https://review.example.com/api/jobs");
+
+  assert.equal(
+    policy.requestOwner(request({ "x-hoaintel-user": "buyer-a", "x-hoaintel-proxy-secret": secret }), url),
+    "buyer-a",
+  );
+  assert.equal(
+    policy.requestOwner(request({ "x-hoaintel-user": "buyer-a", "x-hoaintel-proxy-secret": "wrong" }), url),
+    null,
+  );
+  assert.equal(
+    policy.requestOwner(request({ "x-hoaintel-proxy-secret": secret, origin: "https://evil.test" }), url),
+    null,
+  );
+});
+
+test("helpers keep their contracts", async () => {
+  assert.deepEqual(safeName("../../etc/passwd"), ".._.._etc_passwd");
+  assert.equal(safeName(""), "document.pdf");
+
+  const short = truncateMiddle("abcdef", 10);
+  assert.equal(short.text, "abcdef");
+  assert.equal(short.truncated, false);
+
+  const long = truncateMiddle("abcdefghij", 8, "..");
+  assert.equal(long.truncated, true);
+  assert.equal(long.text, "abc..hij");
+
+  const order = await mapBounded([5, 1, 3], 2, async (value) => {
+    await new Promise((resolve) => setTimeout(resolve, value));
+    return value * 2;
+  });
+  assert.deepEqual(order, [10, 2, 6]);
+});
