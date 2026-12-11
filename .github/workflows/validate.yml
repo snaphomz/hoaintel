@@ -22,6 +22,11 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+      - name: Install Poppler for PDF integration tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y poppler-utils
+          command -v pdfinfo pdftotext pdftoppm
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
@@ -35,8 +40,6 @@ jobs:
       - run: docker build --platform linux/amd64 --provenance=false -f Dockerfile.lambda -t hoaintel-worker:ci .
       - name: Install smoke test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y poppler-utils
           python -m venv .venv
           .venv/bin/python -m pip install -r export/requirements.txt
           npx playwright install --with-deps chromium
