@@ -249,4 +249,54 @@ test("upload, ownership, partial review, replay and an isolated export retry", a
   stream.close();
   replay.close();
   for (const id of jobs.keys()) jobs.delete(id);
+
+  const renderOrigin = "https://fixture.onrender.com";
+  const demo = createServer(createHandler(accessPolicy("0.0.0.0", {
+    HOAINTEL_DEMO_MODE: "render",
+    RENDER: "true",
+    RENDER_SERVICE_TYPE: "web",
+    RENDER_EXTERNAL_URL: renderOrigin,
+  })));
+  await new Promise<void>((resolve) => demo.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => demo.close(() => resolve())));
+  const address = demo.address();
+  assert.ok(address && typeof address !== "string");
+  const demoUrl = `http://127.0.0.1:${address.port}`;
+  const first = await fetch(demoUrl, { headers: { "sec-fetch-site": "cross-site" } });
+  const second = await fetch(demoUrl);
+  const getCookie = (response: Response) => {
+    const cookie = response.headers.get("set-cookie");
+    assert.match(cookie ?? "", /^__Host-hoaintel-demo=.*; Path=\/; Secure; HttpOnly; SameSite=Lax$/);
+    return cookie!.split(";")[0]!;
+  };
+  const firstCookie = getCookie(first);
+  const secondCookie = getCookie(second);
+  assert.notEqual(firstCookie, secondCookie);
+  const createReview = (cookie: string, origin = renderOrigin) => fetch(`${demoUrl}/api/jobs`, {
+    method: "POST",
+    headers: { cookie, origin, "content-type": "application/json" },
+    body: JSON.stringify({ files: [{ name: "demo.pdf", size: pdf.length }] }),
+  });
+  assert.equal((await createReview(firstCookie, "https://invalid.example")).status, 401);
+  const createdReview = await createReview(firstCookie);
+  assert.equal(createdReview.status, 202);
+  const { id } = await createdReview.json() as { id: string };
+  const demoReport = `${demoUrl}/api/jobs/${id}`;
+  assert.equal((await fetch(`${demoReport}/analysis.json`, { headers: { cookie: secondCookie } })).status, 404);
+  assert.equal((await fetch(`${demoReport}/email`, { method: "POST", headers: { cookie: firstCookie } })).status, 403);
+  const demoHeaders = { cookie: firstCookie, origin: renderOrigin };
+  assert.equal((await fetch(`${demoReport}/file/0`, {
+    method: "PUT", headers: demoHeaders, body: Uint8Array.from(pdf),
+  })).status, 204);
+  assert.equal((await fetch(`${demoReport}/seal`, { method: "POST", headers: demoHeaders })).status, 200);
+  await until(() => jobs.get(id)?.deep.export?.status === "ready", "the demo PDF export");
+  assert.equal((await fetch(`${demoReport}/report.pdf`, { headers: { cookie: firstCookie } })).status, 200);
+  assert.equal((await fetch(`${demoReport}/report.pdf`, { headers: { cookie: secondCookie } })).status, 404);
+  jobs.delete(id);
+  for (let index = 0; index < 3; index++) {
+    const next = await createReview(secondCookie);
+    assert.equal(next.status, 202);
+    jobs.delete((await next.json() as { id: string }).id);
+  }
+  assert.equal((await createReview(firstCookie)).status, 429, "browser sessions share the hourly quota");
 });

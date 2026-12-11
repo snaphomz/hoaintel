@@ -6,7 +6,7 @@ import { extname, join, normalize, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
-import { accessPolicy, type AccessPolicy } from "./access.js";
+import { accessPolicy, isDemoLanding, type AccessPolicy } from "./access.js";
 import { apiKeys, config } from "./config.js";
 import { deliver, validAddress } from "./email.js";
 import {
@@ -113,12 +113,10 @@ async function handle(
   url: URL,
   owner: string,
   policy: AccessPolicy,
+  takeDemoReview: () => boolean,
 ): Promise<void> {
   const { pathname } = url;
-
-  if (req.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
-    return serveStatic(res, join(config.webDir, "index.html"));
-  }
+  const maxActiveJobs = policy.demo ? Math.min(config.maxActiveJobs, 2) : config.maxActiveJobs;
 
   if (req.method === "POST" && pathname === "/api/jobs") {
     const body = JSON.parse((await readBody(req, 64 * 1024)).toString("utf8") || "{}") as {
@@ -149,8 +147,11 @@ async function handle(
     if (names.some((name) => /[\u0000-\u001F]/.test(name))) {
       return sendJson(res, 400, { error: "A filename contains control characters" });
     }
-    if (activeCount() >= config.maxActiveJobs || jobs.size >= config.maxRetainedJobs) {
+    if (activeCount() >= maxActiveJobs || jobs.size >= config.maxRetainedJobs) {
       return sendJson(res, 429, { error: "Review capacity is full. Try again later." });
+    }
+    if (policy.demo && !takeDemoReview()) {
+      return sendJson(res, 429, { error: "The demo review limit has been reached. Try again later." });
     }
 
     const id = randomUUID();
@@ -355,8 +356,11 @@ async function handle(
     if (job.active || (!retryPdf && !retryAnalysis)) {
       return sendJson(res, 409, { error: "This review cannot be retried now" });
     }
-    if (activeCount() >= config.maxActiveJobs || job.retries >= config.maxRetries) {
+    if (activeCount() >= maxActiveJobs || job.retries >= config.maxRetries) {
       return sendJson(res, 429, { error: "Retry capacity is unavailable" });
+    }
+    if (policy.demo && !retryPdf && !takeDemoReview()) {
+      return sendJson(res, 429, { error: "The demo review limit has been reached. Try again later." });
     }
     job.retries++;
     job.active = true;
@@ -370,6 +374,7 @@ async function handle(
   if (req.method === "POST" && emailRoute) {
     const job = jobOr404(res, emailRoute[1] as string, owner);
     if (!job) return;
+    if (policy.demo) return sendJson(res, 403, { error: "Email delivery is disabled in the demo." });
     const body = JSON.parse((await readBody(req, 16 * 1024)).toString("utf8") || "{}") as { to?: unknown };
     if (!validAddress(body?.to)) return sendJson(res, 400, { error: "Enter a valid email address" });
     const pdf = job.deep.export?.path;
@@ -405,14 +410,17 @@ async function handle(
   return sendJson(res, 404, { error: "Not found" });
 }
 
-async function serveStatic(res: ServerResponse, path: string): Promise<void> {
+async function serveStatic(res: ServerResponse, path: string, demo: boolean): Promise<void> {
   const resolved = normalize(path);
   const webDir = resolve(config.webDir);
   if (resolved !== webDir && !resolved.startsWith(webDir + sep)) {
     return sendJson(res, 403, { error: "Forbidden" });
   }
   try {
-    const data = await readFile(resolved);
+    const file = await readFile(resolved);
+    const data = demo && resolved === join(webDir, "index.html")
+      ? Buffer.from(file.toString("utf8").replace("<html", '<html data-hoaintel-demo="true"'))
+      : file;
     res.writeHead(200, { "content-type": contentType(resolved), "content-length": data.length });
     res.end(data);
   } catch {
@@ -422,24 +430,36 @@ async function serveStatic(res: ServerResponse, path: string): Promise<void> {
 
 // -------------------------------------------------------------------- server
 
-async function serveWeb(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+async function serveWeb(req: IncomingMessage, res: ServerResponse, url: URL, demo: boolean): Promise<boolean> {
   if (req.method !== "GET" || url.pathname.startsWith("/api/")) return false;
   const candidate = resolve(join(config.webDir, normalize(url.pathname)));
   try {
     const info = await stat(candidate);
     if (info.isFile()) {
-      await serveStatic(res, candidate);
+      await serveStatic(res, candidate, demo);
       return true;
     }
   } catch {
     // Fall through to the app shell.
   }
-  await serveStatic(res, join(config.webDir, "index.html"));
+  await serveStatic(res, join(config.webDir, "index.html"), demo);
   return true;
 }
 
 /** The request handler, without a socket. Exported so a test can drive it directly. */
 export function createHandler(policy: AccessPolicy): (req: IncomingMessage, res: ServerResponse) => void {
+  let quotaHour = -1;
+  let reviewStarts = 0;
+  const takeDemoReview = (): boolean => {
+    const hour = Math.floor(Date.now() / 3_600_000);
+    if (hour !== quotaHour) {
+      quotaHour = hour;
+      reviewStarts = 0;
+    }
+    if (reviewStarts >= 4) return false;
+    reviewStarts++;
+    return true;
+  };
   return (req, res) => {
   void (async () => {
     if (req.method === "GET" && req.url === "/health") return sendJson(res, 200, { ok: true });
@@ -455,11 +475,17 @@ export function createHandler(policy: AccessPolicy): (req: IncomingMessage, res:
     res.setHeader("referrer-policy", "no-referrer");
     res.setHeader("x-content-type-options", "nosniff");
 
-    const owner = policy.requestOwner(req, url);
+    let owner = policy.requestOwner(req, url);
+    const acceptableOrigin = !req.headers.origin;
+    if (!owner && policy.demo && acceptableOrigin && isDemoLanding(req, url)) {
+      const session = policy.demo.issue();
+      owner = session.owner;
+      res.setHeader("set-cookie", session.cookie);
+    }
     if (!owner) return sendJson(res, 401, { error: "Authentication required" });
 
-    if (await serveWeb(req, res, url)) return;
-    await handle(req, res, url, owner, policy);
+    if (await serveWeb(req, res, url, Boolean(policy.demo))) return;
+    await handle(req, res, url, owner, policy, takeDemoReview);
   })().catch((error: { headersSent?: boolean; status?: number; message?: string } & Error) => {
     if (res.headersSent) {
       res.destroy();
@@ -504,7 +530,7 @@ if (isMain) {
     console.log(`HOAIntel demo http://${config.host}:${config.port}`);
     console.log(`  quick pass   ${config.quickModel}`);
     console.log(`  deep pass    ${config.deepModel}`);
-    console.log(`  access       ${policy.restricted ? "authenticated reverse proxy" : "local browser"}`);
+    console.log(`  access       ${policy.demo ? "anonymous demo sessions" : policy.restricted ? "authenticated reverse proxy" : "local browser"}`);
     console.log(`  provider     ${config.provider}`);
     console.log(`  runs         ${config.runsDir}`);
     if (config.useGateway) {

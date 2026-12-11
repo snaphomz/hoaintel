@@ -6,6 +6,8 @@ import { Viewer } from "./components/Viewer.js";
 import type { Selection } from "./types.js";
 import { useJob } from "./useJob.js";
 
+const isDemo = document.documentElement.dataset.hoaintelDemo === "true";
+
 export function App(): ReactElement {
   const job = useJob();
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -71,7 +73,7 @@ export function App(): ReactElement {
               <a className="primary" href={pdf} download="hoaintel-review.pdf">
                 Download the report
               </a>
-              <form className="email" onSubmit={sendEmail}>
+              {!isDemo && <form className="email" onSubmit={sendEmail}>
                 <input
                   type="email"
                   placeholder="you@example.com"
@@ -82,7 +84,7 @@ export function App(): ReactElement {
                 <button type="submit" disabled={sending}>
                   Email a copy
                 </button>
-              </form>
+              </form>}
               <p className="fine">{emailNote}</p>
             </div>
           ) : null}

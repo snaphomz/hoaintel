@@ -97,12 +97,29 @@ by Vite, so the container needs neither `node_modules` nor a bundler.
 
 ## Shared deployment
 
-The app refuses to bind a non-loopback address unless `HOAINTEL_PROXY_SECRET` (32
+For a **temporary standalone demo**, point a Render Docker Web Service at
+`main`. The Dockerfile enables demo mode on Render Web Services and uses the
+service's default HTTPS URL. Set `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` in
+the service's server-side environment, and use `/health` as the health check.
+Use one instance so jobs and browser sessions stay on the same machine.
+
+The demo uses signed browser cookies to isolate reviews. Each instance accepts
+four review starts per UTC hour and runs at most two jobs concurrently. Email
+delivery is disabled in this mode. Jobs, cookies, and quota state reset when
+the server restarts. Visitors who can open the demo URL can start a review and
+use the configured provider quota.
+
+### Authenticated proxy
+
+With demo mode off, the app refuses to bind a non-loopback address unless `HOAINTEL_PROXY_SECRET` (32
 characters or more) and `HOAINTEL_PUBLIC_ORIGIN` are set. In that mode every
 request must arrive through a proxy that replaces `X-HOAIntel-Proxy-Secret` with
 the configured secret and `X-HOAIntel-User` with a verified identity. Jobs belong
 to the identity that created them; anyone else gets 404. `/health` is exempt so a
 platform health check can reach it.
+
+An existing proxy secret takes precedence over demo mode. Set
+`HOAINTEL_DEMO_MODE=0` to opt out of the Render demo default.
 
 Cloudflare Containers runs this image as-is, behind a Worker and a Durable Object.
 The Worker is the only ingress, which is where the identity comes from, and it

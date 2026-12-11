@@ -36,9 +36,10 @@ COPY prompts ./prompts
 RUN mkdir -p /app/runs && chown -R node:node /app/runs
 USER node
 
-# A non-loopback listener requires HOAINTEL_PROXY_SECRET and HOAINTEL_PUBLIC_ORIGIN.
+# Render Web Services use demo mode unless a trusted proxy secret is configured.
 ENV HOST=0.0.0.0 \
     PORT=8080 \
+    HOAINTEL_DEMO_MODE=render \
     AI_PROVIDER=direct
 EXPOSE 8080
 
