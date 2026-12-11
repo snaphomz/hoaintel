@@ -16,6 +16,9 @@ const source = join(ROOT, "dist", "web");
 
 async function* walk(dir: string): AsyncGenerator<string> {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
+    // A `__` name is a local fixture someone dropped in `dist/web` to drive the browser, never a build
+    // product: it must not become a public URL.
+    if (entry.name.startsWith("__") || entry.name.startsWith(".")) continue;
     const path = join(dir, entry.name);
     if (entry.isDirectory()) yield* walk(path);
     else if (entry.isFile()) yield path;

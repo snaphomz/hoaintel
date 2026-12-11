@@ -15,3 +15,6 @@ __pycache__/
 infra/build/
 infra/cdk.out/
 cdk.out/
+
+# local browser test settings
+.env.browser

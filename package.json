@@ -6,7 +6,7 @@
     "lib": "lib"
   },
   "scripts": {
-    "test": "npm run build:server && node --test dist/server/*.test.js",
+    "test": "npm run build:server && node --test dist/server/*.test.js && npm run test:web",
     "build:server": "tsc -p tsconfig.json",
     "build:web": "vite build",
     "build": "npm run build:server && npm run build:web",
@@ -19,7 +19,8 @@
     "infra:synth": "npm run infra:stage && cdk synth --quiet",
     "infra:deploy": "npm run infra:stage && cdk deploy --require-approval never",
     "infra:destroy": "cdk destroy --require-approval never",
-    "deploy:web": "npm run build:web && tsx scripts/upload-static.ts"
+    "deploy:web": "npm run build:web && tsx scripts/upload-static.ts",
+    "test:web": "tsx --test scripts/poll.test.ts"
   },
   "repository": {
     "type": "git",

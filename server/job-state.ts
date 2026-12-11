@@ -47,6 +47,17 @@ export const cardKey = (userId: string, jobId: string, index: number): string =>
   `jobs/${userId}/${jobId}/cards/document-${pad(index)}.json`;
 export const markerKey = (jobId: string): string => `_index/running/${jobId}.json`;
 
+// ---------------------------------------------------------------- evidence
+//
+// The viewer shows a cited page with the passage marked. Rendering it needs poppler, so the worker
+// does that once and leaves the two artifacts a light renderer needs: the page picture and its word
+// boxes. The controller only assembles them (section 5.4). Stored only for pages a point or a finding
+// cites, which is why the count stays small.
+export const pagePngKey = (userId: string, jobId: string, index: number, page: number): string =>
+  `jobs/${userId}/${jobId}/pages/document-${pad(index)}/${page}.png`;
+export const pageWordsKey = (userId: string, jobId: string, index: number, page: number): string =>
+  `jobs/${userId}/${jobId}/pages/document-${pad(index)}/${page}.json`;
+
 export interface CardRecord {
   index: number;
   status: "ready" | "error";

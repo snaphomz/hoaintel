@@ -1,16 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type {
-  CitationReport,
-  ExportState,
-  PacketCoverage,
-  PageCoverage,
-  Point,
-  QuickResult,
-  UiDeep,
-  UiFile,
-} from "./types.js";
-
-const jobUrl = (jobId: string, path: string): string => `/api/jobs/${jobId}${path}`;
+import type { CitationReport, PageCoverage, PacketCoverage, QuickResult, UiDeep, UiFile } from "./types.js";
+import { backoffMs, cadenceMs, pollOnce, type CardSeen, type PollFlags, type PolledCard } from "./poll.js";
 
 export interface JobState {
   jobId: string | null;
@@ -22,6 +12,50 @@ export interface JobState {
   start: (files: File[]) => Promise<void>;
 }
 
+const EXPIRED = "This review expired. Start a new review from the home page.";
+const GONE = "This review is unavailable. It may have expired or require sign-in.";
+const INTERRUPTED = "Connection interrupted. Reconnecting…";
+
+/** The UI's status vocabulary, from the worker's stage text. Only used while a document has no card. */
+function stageStatus(stage: string | undefined): UiFile["status"] {
+  if (!stage) return "queued";
+  if (/transcrib|page image|vision/.test(stage)) return "vision";
+  if (/analy|flagg/.test(stage)) return "analyzing";
+  if (/extract|text layer/.test(stage)) return "extracting";
+  return "queued";
+}
+
+/** A finished document's card, merged into its file. */
+function cardToFile(file: UiFile, card: PolledCard): UiFile {
+  if (card.status === "ready") {
+    const body = card.payload as { result: QuickResult; coverage: PageCoverage };
+    return { ...file, status: "ready", result: body.result, coverage: body.coverage, livePoints: [], error: null };
+  }
+  const body = card.payload as { message: string; coverage?: PageCoverage; includedInReview?: boolean };
+  return {
+    ...file,
+    status: "error",
+    error: body.message,
+    coverage: body.coverage,
+    includedInReview: body.includedInReview,
+    livePoints: [],
+  };
+}
+
+/** The packet's coverage, built from the names the manifest gave each card. */
+function packetCoverageFrom(files: UiFile[]): PacketCoverage {
+  const empty: PageCoverage = { pages_total: 0, pages_read: 0, unread_pages: [], sparse_pages: [] };
+  const documents = files.map((file) => ({
+    ...(file.coverage ?? empty),
+    filename: file.name,
+    error: file.status === "error" ? (file.error ?? null) : null,
+  }));
+  return {
+    partial: documents.some((doc) => doc.error !== null || doc.unread_pages.length > 0 || doc.sparse_pages.length > 0),
+    documents,
+  };
+}
+
 export function useJob(): JobState {
   const [jobId, setJobId] = useState<string | null>(null);
   const [files, setFiles] = useState<UiFile[]>([]);
@@ -29,123 +63,127 @@ export function useJob(): JobState {
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [uploadNote, setUploadNote] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
-  const sourceRef = useRef<EventSource | null>(null);
 
-  const patchFile = useCallback((index: number, patch: Partial<UiFile>) => {
-    setFiles((previous) =>
-      previous.map((file) => (file.index === index ? { ...file, ...patch } : file)),
-    );
+  // The loop's state lives in refs: it must survive renders without restarting, and a stale closure
+  // must never decide whether a card is new.
+  const timer = useRef<number | null>(null);
+  const etag = useRef<string | null>(null);
+  const seen = useRef<CardSeen>(new Map());
+  const flags = useRef<PollFlags>({});
+  const failures = useRef(0);
+  const activeJob = useRef<string | null>(null);
+
+  const stop = useCallback(() => {
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = null;
+    activeJob.current = null;
   }, []);
 
-  const connect = useCallback(
-    (id: string) => {
-      sourceRef.current?.close();
-      const source = new EventSource(jobUrl(id, "/events"));
-      sourceRef.current = source;
+  /** One cycle of the loop. Every outcome either schedules the next cycle or ends the loop. */
+  const tick = useCallback(
+    async (id: string): Promise<void> => {
+      timer.current = null;
+      if (activeJob.current !== id) return;
+      const result = await pollOnce(id, etag.current, seen.current, fetch, flags.current);
+      if (activeJob.current !== id) return;
 
-      source.addEventListener("job", (event) => {
-        const payload = JSON.parse((event as MessageEvent<string>).data) as {
-          files: Omit<UiFile, "livePoints">[];
-        };
-        setFiles(payload.files.map((file) => ({ ...file, livePoints: [] })));
-        setConnectionError(null);
-      });
+      const next = (delay: number) => {
+        if (activeJob.current !== id || delay <= 0) return;
+        timer.current = window.setTimeout(() => void tick(id), delay);
+      };
 
-      source.addEventListener("doc", (event) => {
-        const { index, status, detail } = JSON.parse((event as MessageEvent<string>).data) as {
-          index: number;
-          status: UiFile["status"];
-          detail?: string;
-        };
-        patchFile(index, { status, detail });
-      });
+      if (result.gone) {
+        stop();
+        setConnectionError(GONE);
+        return;
+      }
+      if (result.failed) {
+        failures.current += 1;
+        setConnectionError(INTERRUPTED);
+        next(backoffMs(failures.current));
+        return;
+      }
 
-      source.addEventListener("doc:point", (event) => {
-        const { index, pointIndex, point } = JSON.parse((event as MessageEvent<string>).data) as {
-          index: number;
-          pointIndex: number;
-          point: Point;
-        };
-        setFiles((previous) =>
-          previous.map((file) => {
-            if (file.index !== index || file.status === "error") return file;
-            const livePoints = file.livePoints.slice();
-            livePoints[pointIndex] = point;
-            return { ...file, livePoints };
-          }),
-        );
-      });
+      failures.current = 0;
+      setConnectionError(null);
 
-      source.addEventListener("doc:ready", (event) => {
-        const { index, result, coverage } = JSON.parse((event as MessageEvent<string>).data) as {
-          index: number;
-          result: QuickResult;
-          coverage: PageCoverage;
-        };
-        patchFile(index, { status: "ready", result, coverage, livePoints: [] });
-      });
+      if (result.unchanged || !result.status) {
+        // Nothing changed. Keep the stage's cadence, which the last real status set.
+        next(3_000);
+        return;
+      }
 
-      source.addEventListener("doc:error", (event) => {
-        const { index, message, coverage, includedInReview } = JSON.parse(
-          (event as MessageEvent<string>).data,
-        ) as { index: number; message: string; coverage?: PageCoverage; includedInReview?: boolean };
-        patchFile(index, {
-          status: "error",
-          error: message,
-          coverage,
-          includedInReview,
-          livePoints: [],
+      const status = result.status;
+      etag.current = result.etag;
+
+      setFiles((previous) => {
+        const base = previous.length === status.files.length && previous.length
+          ? previous
+          : status.files.map((file) => ({ index: file.index, name: file.name, size: file.size, status: "queued" as const, livePoints: [] }));
+        return base.map((file) => {
+          const card = seen.current.get(file.index);
+          if (card) return cardToFile(file, card);
+          if (status.stage && status.status !== "ready" && status.status !== "failed") {
+            return { ...file, status: stageStatus(status.stage), detail: status.stage };
+          }
+          return file;
         });
       });
 
-      source.addEventListener("deep", () => {
-        setDeep({ status: "running", sections: [] });
-      });
+      if (status.status === "expired") {
+        stop();
+        setConnectionError(EXPIRED);
+        return;
+      }
 
-      source.addEventListener("deep:section", (event) => {
-        const { section } = JSON.parse((event as MessageEvent<string>).data) as { section: string };
-        setDeep((previous) =>
-          previous.sections.includes(section)
-            ? previous
-            : { ...previous, sections: [...previous.sections, section] },
-        );
-      });
+      if (status.status === "ready" || status.status === "failed") {
+        // Terminal. The cards are final, so the packet's coverage can be stated once, here.
+        // Derived from the cards the poll has already seen, not from the updater above, which must stay pure.
+        stop();
+        const cards: UiFile[] = status.files.map((file) => {
+          const card = seen.current.get(file.index);
+          const base: UiFile = { index: file.index, name: file.name, size: file.size, status: "queued", livePoints: [] };
+          return card ? cardToFile(base, card) : base;
+        });
 
-      source.addEventListener("deep:ready", (event) => {
-        const { citations, coverage } = JSON.parse((event as MessageEvent<string>).data) as {
-          citations: CitationReport;
-          coverage: PacketCoverage;
-        };
-        setDeep((previous) => ({ status: "ready", sections: previous.sections, citations, coverage }));
-      });
+        if (status.status === "ready") {
+          const review = result.review;
+          const citations = review?.citations as CitationReport | undefined;
+          const coverage = (review?.coverage as PacketCoverage | undefined) ?? packetCoverageFrom(cards);
+          setDeep({
+            status: "ready",
+            sections: [],
+            ...(citations ? { citations } : {}),
+            coverage,
+            // The button appears only for a PDF the server says is there.
+            export: status.report ? { status: "ready" } : { status: "error", error: "The report is not available yet." },
+          });
+        } else {
+          setDeep({ status: "error", sections: [], error: status.error ?? "The review failed." });
+        }
+        return;
+      }
 
-      source.addEventListener("deep:error", (event) => {
-        const { message, coverage } = JSON.parse((event as MessageEvent<string>).data) as {
-          message: string;
-          coverage?: PacketCoverage;
-        };
-        setDeep({ status: "error", sections: [], error: message, coverage });
-      });
+      if (status.status === "reviewing" || status.status === "exporting") {
+        setDeep((current) => (current.status === "idle" ? { status: "running", sections: [] } : current));
+      }
 
-      source.addEventListener("export", (event) => {
-        const state = JSON.parse((event as MessageEvent<string>).data) as ExportState;
-        setDeep((previous) => ({ ...previous, export: state }));
-      });
-
-      source.addEventListener("expired", () => {
-        source.close();
-        setConnectionError("This review expired. Start a new review from the home page.");
-      });
-
-      source.addEventListener("error", () => {
-        setConnectionError(
-          source.readyState === EventSource.CLOSED
-            ? "This review is unavailable. It may have expired or require sign-in."
-            : "Connection interrupted. Reconnecting…",
-        );
-      });
+      next(cadenceMs(status.status, status.stage));
     },
-    [patchFile],
+    [stop],
+  );
+
+  const follow = useCallback(
+    (id: string) => {
+      stop();
+      etag.current = null;
+      seen.current = new Map();
+      flags.current = {};
+      failures.current = 0;
+      activeJob.current = id;
+      void tick(id);
+    },
+    [stop, tick],
   );
 
   const start = useCallback(
@@ -155,45 +193,63 @@ export function useJob(): JobState {
       setUploadNote(null);
       let id: string | null = null;
       try {
-        const response = await fetch("/api/jobs", {
+        // 1. Create the job: the controller returns one presigned POST per file.
+        const response = await fetch("/api/uploads", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ files: selected.map((file) => ({ name: file.name, size: file.size })) }),
         });
-        const created = (await response.json()) as { id?: string; error?: string };
-        if (!response.ok || !created.id) throw new Error(created.error ?? "Upload could not start.");
+        if (response.status === 429) {
+          throw new Error("There are already reviews in progress. Try again in a minute.");
+        }
+        const created = (await response.json().catch(() => ({}))) as {
+          jobId?: string;
+          uploads?: { key: string; url: string; fields: Record<string, string> }[];
+          error?: string;
+        };
+        if (!response.ok || !created.jobId || !created.uploads) {
+          throw new Error(created.error ?? "Upload could not start.");
+        }
 
-        id = created.id;
+        id = created.jobId;
         setJobId(id);
         setFiles(
-          selected.map((file, index) => ({
-            index,
-            name: file.name,
-            size: file.size,
-            status: "awaiting",
-            livePoints: [],
-          })),
+          selected.map((file, index) => ({ index, name: file.name, size: file.size, status: "uploading", livePoints: [] })),
         );
-        connect(id);
-
         const url = new URL(location.href);
         url.searchParams.set("job", id);
         history.replaceState(null, "", url);
 
+        // 2. Upload each file straight to S3. The bytes never pass through the controller or Lambda.
+        // The browser's own view of this response is not trustworthy — a cross-origin reply the page
+        // is not allowed to read looks identical to a failed one — so the upload is judged by step 3.
         for (let index = 0; index < selected.length; index++) {
-          const sent = await fetch(jobUrl(id, `/file/${index}`), {
-            method: "PUT",
-            headers: { "content-type": "application/pdf" },
-            body: selected[index] as File,
-          });
-          if (!sent.ok) {
-            const body = (await sent.json().catch(() => ({}))) as { error?: string };
-            patchFile(index, { status: "error", error: body.error ?? "This file could not be uploaded." });
-          }
+          const descriptor = created.uploads[index];
+          if (!descriptor) continue;
+          const form = new FormData();
+          for (const [name, value] of Object.entries(descriptor.fields)) form.append(name, value);
+          form.append("file", selected[index] as File);
+          await fetch(descriptor.url, { method: "POST", body: form }).catch(() => null);
         }
 
-        const sealed = await fetch(jobUrl(id, "/seal"), { method: "POST" });
+        // 3. Seal: the controller checks each file is a PDF, then starts the worker. Its `missing`
+        // list is the only trustworthy statement about what arrived, because the server looked.
+        const sealed = await fetch(`/api/jobs/${id}/seal`, { method: "POST" });
         if (!sealed.ok) throw new Error("Could not finish the upload.");
+        const outcome = (await sealed.json().catch(() => ({}))) as { missing?: number[] };
+        if (outcome.missing?.length) {
+          const missing = outcome.missing;
+          setFiles((previous) =>
+            previous.map((file) =>
+              missing.includes(file.index)
+                ? { ...file, status: "error", error: "This file did not reach the server." }
+                : file,
+            ),
+          );
+        }
+
+        // 4. Follow the job. From here on the server is the only source of truth.
+        follow(id);
       } catch (error) {
         const message = error instanceof Error ? error.message : "Upload failed.";
         if (id) setConnectionError(message);
@@ -202,18 +258,19 @@ export function useJob(): JobState {
         setUploading(false);
       }
     },
-    [connect, patchFile, uploading],
+    [follow, uploading],
   );
 
+  // A reopened link resumes the poll. Nothing is stored in the browser; the URL carries the job.
   useEffect(() => {
     const requested = new URLSearchParams(location.search).get("job");
     if (!requested) return;
     setJobId(requested);
-    connect(requested);
-    return () => sourceRef.current?.close();
-  }, [connect]);
+    follow(requested);
+    return stop;
+  }, [follow, stop]);
 
-  useEffect(() => () => sourceRef.current?.close(), []);
+  useEffect(() => stop, [stop]);
 
   return { jobId, files, deep, connectionError, uploadNote, uploading, start };
 }

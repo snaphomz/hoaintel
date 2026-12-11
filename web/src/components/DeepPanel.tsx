@@ -110,6 +110,11 @@ export function DeepPanel({ deep, connectionError, jobStarted, jobId }: DeepPane
         <div className="verdict" key="citations">
           <b>{`${citations.confirmed} quotations matched the native PDF text`}</b>
           <p>{`${incomplete.length} of ${citations.findings.length} findings have missing or unconfirmed source evidence.`}</p>
+          {citations.ocrUnconfirmed ? (
+            <p className="fine">{
+              `${citations.ocrUnconfirmed} quotations were read from a page image by OCR. They are in the document, but no text layer can confirm them.`
+            }</p>
+          ) : null}
           <details>
             <summary>Evidence by finding</summary>
             <ul>

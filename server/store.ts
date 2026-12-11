@@ -7,6 +7,7 @@
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
@@ -41,6 +42,8 @@ export interface ObjectStore {
   /** Binary objects — the buyer PDF — are not JSON. */
   putBytes(key: string, bytes: Uint8Array, contentType: string): Promise<string>;
   getBytes(key: string): Promise<Uint8Array | null>;
+  /** Whether the key exists, without transferring it. */
+  exists(key: string): Promise<boolean>;
   list(prefix: string): Promise<{ key: string; etag: string }[]>;
 }
 
@@ -126,6 +129,16 @@ export class S3Store implements ObjectStore {
     }
   }
 
+  async exists(key: string): Promise<boolean> {
+    try {
+      await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
+      return true;
+    } catch (error) {
+      if ((error as { name?: string }).name === "NotFound") return false;
+      throw error;
+    }
+  }
+
   async list(prefix: string): Promise<{ key: string; etag: string }[]> {
     const found: { key: string; etag: string }[] = [];
     let token: string | undefined;
@@ -181,6 +194,10 @@ export class MemoryStore implements ObjectStore {
 
   async getBytes(key: string): Promise<Uint8Array | null> {
     return this.bytes.get(key)?.slice() ?? null;
+  }
+
+  async exists(key: string): Promise<boolean> {
+    return this.objects.has(key) || this.bytes.has(key);
   }
 
   async list(prefix: string): Promise<{ key: string; etag: string }[]> {

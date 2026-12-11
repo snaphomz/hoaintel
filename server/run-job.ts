@@ -7,7 +7,9 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { jobs, processOne, pump, type DocumentDeps, type Job, type JobFile } from "./jobs.js";
+import { jobs, processOne, pump, render, type DocumentDeps, type Job, type JobFile } from "./jobs.js";
+import { citedPages, writeEvidence } from "./evidence.js";
+import { reviewKey } from "./s3-emitter.js";
 import {
   manifestKey,
   readCard,
@@ -155,8 +157,53 @@ export async function runJob(options: RunJobOptions): Promise<RunJobResult> {
       await options.emitter.flush();
     }
 
+    // A review already in S3 is the review. This is what makes a retry cheap: the packet review is
+    // the expensive call, and a job whose review succeeded but whose PDF failed must not pay for it
+    // again. It is also why a retry after a review failure costs one call, not one per document —
+    // the cards and the OCR checkpoint are already there.
+    if (job.deep.status === "idle") {
+      const stored = await options.store.get<Record<string, unknown>>(reviewKey(options.userId, options.jobId));
+      if (stored?.value?.report) {
+        job.deep = {
+          status: "ready",
+          report: stored.value.report as never,
+          citations: stored.value.citations as never,
+          usage: stored.value.usage as never,
+          ms: stored.value.ms as number | undefined,
+          coverage: stored.value.coverage as never,
+          export: { status: "rendering" },
+        };
+      }
+    }
+
     await pump(job);
     await options.emitter.flush();
+
+    // The review is ready but the PDF is not — a failed export, or a review restored above.
+    if (job.deep.status === "ready" && job.deep.export?.status !== "ready") {
+      await render(job);
+      await options.emitter.flush();
+    }
+
+    // The page pictures and word boxes the viewer needs. After the review, because the review's
+    // findings cite pages too.
+    const pages = citedPages(
+      job.files.map((file) => ({ index: file.index, name: file.name, result: file.result ?? null })),
+      (job.deep.report?.findings ?? []) as { evidence?: unknown }[],
+    );
+    const paths = new Map(job.files.filter((file) => file.path).map((file) => [file.index, file.path as string]));
+    if (pages.length) {
+      await writeEvidence({
+        store: options.store,
+        userId: options.userId,
+        jobId: options.jobId,
+        paths,
+        pages,
+        deadline: options.deadline,
+        now: options.now,
+      });
+    }
+
     await uploadReport(options, job);
     return { documents, skipped, ranOutOfTime: false };
   } finally {

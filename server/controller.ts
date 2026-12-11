@@ -8,7 +8,16 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { config } from "./config.js";
 import { identify } from "./identify.js";
-import { createState, manifestKey, readCard, readState, updateState } from "./job-state.js";
+import {
+  createState,
+  manifestKey,
+  pagePngKey,
+  pageWordsKey,
+  readCard,
+  readState,
+  updateState,
+} from "./job-state.js";
+import { lineRects, locateQuote, type Word } from "./snippet.js";
 import type { ObjectStore } from "./store.js";
 
 export interface UploadDescriptor {
@@ -166,19 +175,38 @@ export function createController(deps: ControllerDeps) {
         res.writeHead(304, { etag });
         return void res.end();
       }
+      // The manifest rides along so the browser can draw the file list from the first poll, before any
+      // card exists. It is small and written once, so it costs nothing to include.
+      const manifest = await deps.store.get<{ files: { index: number; name: string; size: number }[] }>(
+        manifestKey(userId, jobId),
+      );
       res.writeHead(200, {
         "content-type": "application/json; charset=utf-8",
         etag,
         "cache-control": "no-store",
       });
-      return void res.end(JSON.stringify(found.state));
+      // Once the job is ready, say whether the report exists, so the browser only offers the download
+      // for a PDF that is really there. One HEAD per poll, and polling stops at ready.
+      const report =
+        found.state.status === "ready"
+          ? await deps.store.exists(`jobs/${userId}/${jobId}/exports/final-report.pdf`)
+          : undefined;
+      return void res.end(
+        JSON.stringify({
+          ...found.state,
+          files: manifest?.value.files ?? [],
+          ...(report === undefined ? {} : { report }),
+        }),
+      );
     }
 
+    // Every finished card in one response. A poll then costs one request, not one per document, and
+    // a card is immutable once written, so the whole list can be read without a conditional fetch.
     if (req.method === "GET" && rest === "cards") {
       const cards = [];
       for (const index of found.state.completed) {
         const card = await readCard(deps.store, userId, jobId, index);
-        if (card) cards.push({ index, status: card.status });
+        if (card) cards.push({ index, status: card.status, payload: card.payload });
       }
       return json(res, 200, { cards });
     }
@@ -202,6 +230,66 @@ export function createController(deps: ControllerDeps) {
       return void res.end();
     }
 
+    // POST /api/jobs/{id}/deep/retry — run the review again, or only the PDF if the review exists.
+    // The worker decides which, from what is already in the bucket, so a retry never repeats a model
+    // call whose result is on disk.
+    if (req.method === "POST" && rest === "deep/retry") {
+      const live = found.state.status === "running" && (found.state.leaseUntil ?? 0) > now();
+      if (live) return json(res, 409, { error: "The review is still running." });
+      try {
+        await updateState(deps.store, userId, jobId, (state) => {
+          const { error: _error, ...rest } = state;
+          return { ...rest, status: "queued", stage: "queued" };
+        }, now());
+        await deps.invoke(jobId, userId);
+      } catch {
+        return json(res, 503, { error: "The retry could not be started" });
+      }
+      return json(res, 202, { ok: true });
+    }
+
+    const pageRoute = /^document\/(\d+)\/page\/(\d+)$/.exec(rest);
+    if (req.method === "GET" && pageRoute) {
+      // The worker renders the pages something cited; the controller signs the one that exists and
+      // does no rendering of its own (§5.4).
+      const key = pagePngKey(userId, jobId, Number(pageRoute[1]), Number(pageRoute[2]));
+      if (!(await deps.store.exists(key))) return json(res, 404, { error: "This page was not rendered" });
+      res.writeHead(302, { location: await deps.signDownload(key) });
+      return void res.end();
+    }
+
+    const pointRoute = /^document\/(\d+)\/point\/(\d+)\/page\.svg$/.exec(rest);
+    if (req.method === "GET" && pointRoute) {
+      const index = Number(pointRoute[1]);
+      const pointIndex = Number(pointRoute[2]);
+      const card = await readCard(deps.store, userId, jobId, index);
+      const point = (card?.payload as { result?: { points?: { page?: unknown; quote?: unknown }[] } })?.result
+        ?.points?.[pointIndex];
+      const page = Number(point?.page);
+      const quote = typeof point?.quote === "string" ? point.quote : "";
+      if (!Number.isSafeInteger(page) || page < 1) return json(res, 404, { error: "This point has no page" });
+
+      const pngKey = pagePngKey(userId, jobId, index, page);
+      const words = await deps.store.get<{ width: number; height: number; words: Word[] }>(
+        pageWordsKey(userId, jobId, index, page),
+      );
+      if (!(await deps.store.exists(pngKey)) || !words) {
+        return json(res, 404, { error: "This page was not rendered" });
+      }
+
+      const found = quote ? locateQuote(words.value.words, quote) : null;
+      const rects = found ? lineRects(found.matches) : [];
+      const svg = highlightSvg({
+        page,
+        width: words.value.width,
+        height: words.value.height,
+        image: await deps.signDownload(pngKey),
+        rects,
+      });
+      res.writeHead(200, { "content-type": "image/svg+xml; charset=utf-8", "cache-control": "no-store" });
+      return void res.end(svg);
+    }
+
     // A page the review never cited was never rendered; the controller does not render on demand.
     if (req.method === "GET" && /^document\/\d+\/page\/\d+$/.test(rest)) {
       return json(res, 404, { error: "This page was not rendered" });
@@ -209,6 +297,37 @@ export function createController(deps: ControllerDeps) {
 
     return json(res, 404, { error: "Not found" });
   };
+}
+
+/**
+ * One page with its passage marked.
+ *
+ * The page picture is referenced by a signed URL rather than embedded: the SVG stays a few hundred
+ * bytes, and the controller never moves an image through Lambda. An `<object>` loading an SVG document
+ * fetches its `<image>` itself, so no CORS is involved.
+ */
+export function highlightSvg(options: {
+  page: number;
+  width: number;
+  height: number;
+  image: string;
+  rects: { x: number; y: number; x2: number; y2: number }[];
+}): string {
+  const escape = (value: string): string =>
+    value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const marks = options.rects
+    .map(
+      (rect) =>
+        `<rect x="${(rect.x - 1).toFixed(2)}" y="${(rect.y - 1).toFixed(2)}" width="${(rect.x2 - rect.x + 2).toFixed(2)}" height="${(rect.y2 - rect.y + 2).toFixed(2)}" fill="#f6c945" fill-opacity="0.42" rx="1.5"/>`,
+    )
+    .join("");
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${options.width}" height="${options.height}" viewBox="0 0 ${options.width} ${options.height}">
+<title>Page ${escape(String(options.page))}</title>
+<rect width="${options.width}" height="${options.height}" fill="#ffffff"/>
+<image x="0" y="0" width="${options.width}" height="${options.height}" xlink:href="${escape(options.image)}"/>
+${marks}
+</svg>`;
 }
 
 async function readBody(req: IncomingMessage, limit: number): Promise<string> {

@@ -33,6 +33,19 @@ if (local && !/^https?:\/\/(localhost|127\.0\.0\.1|172\.(1[6-9]|2\d|3[01])\.|10\
   throw new Error("HOAINTEL_FUNCTION_ENDPOINT must be a loopback or private address; that is what makes it the local profile.");
 }
 
+/**
+ * The page's own origin, for the bucket's CORS rule: the browser uploads straight to S3, so the bucket
+ * must admit a cross-origin POST from exactly this origin. Production has to state it — `*` would let
+ * any site on the internet use a presigned POST that leaks — and the local profile may default to `*`
+ * because its bucket is an emulator on this machine.
+ */
+const origin = process.env.HOAINTEL_PUBLIC_ORIGIN;
+if (!local && !origin) {
+  throw new Error(
+    "HOAINTEL_PUBLIC_ORIGIN is required in production: it is the only origin the bucket admits uploads from.",
+  );
+}
+
 /** `/hoaintel/` in production, `/hoaintel/local/` locally. A placeholder can then never be the real key. */
 const keyPrefix = process.env.HOAINTEL_KEY_PREFIX ?? (local ? "/hoaintel/local/" : "/hoaintel/");
 const withKeys = process.env.HOAINTEL_SSM_KEYS !== "off";
@@ -52,6 +65,7 @@ const stack = new HoaintelStack(app, process.env.STACK_NAME ?? "Hoaintel", {
   ...(modelBase ? { modelBase } : {}),
   // Floci, locally. Unset against real AWS, where the SDK resolves its own endpoint.
   ...(endpoint ? { endpoint } : {}),
+  ...(origin ? { publicOrigin: origin } : {}),
   // An image the pipeline pushed. Locally that is Floci's registry, which is only reachable by a
   // localhost name, so the full URI wins over repository + tag.
   ...(process.env.HOAINTEL_IMAGE_URI || process.env.HOAINTEL_IMAGE_TAG

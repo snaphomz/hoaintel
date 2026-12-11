@@ -4,8 +4,18 @@
     {
       "name": "hoaintel-demo",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["/home/no-good-coder08/work/HOAintel/stream-demo/dist/server/index.js"],
+      "runtimeArgs": [
+        "/home/no-good-coder08/work/HOAintel/stream-demo/dist/server/index.js"
+      ],
       "port": 8099
+    },
+    {
+      "name": "hoaintel-browser",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "scripts/browser-proxy.mjs"
+      ],
+      "port": 8098
     }
   ]
 }

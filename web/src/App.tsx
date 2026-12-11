@@ -6,6 +6,9 @@ import { Viewer } from "./components/Viewer.js";
 import type { Selection } from "./types.js";
 import { useJob } from "./useJob.js";
 
+/** Email is not served by the AWS controller yet (§5.1). Hidden until it is, not left to 404. */
+const EMAIL_AVAILABLE = false;
+
 export function App(): ReactElement {
   const job = useJob();
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -15,7 +18,9 @@ export function App(): ReactElement {
 
   const done = job.files.filter((file) => file.status === "ready").length;
   const pageCount = job.files.reduce((total, file) => total + (file.coverage?.pages_total ?? 0), 0);
-  const pdf = job.deep.export?.pdf ?? null;
+  // The report is served by the controller once it exists: a 302 to a signed S3 URL. Nothing else is
+  // linked until the export has landed, so the button cannot point at a report that is not there yet.
+  const pdf = job.deep.status === "ready" && job.jobId ? `/api/jobs/${job.jobId}/report` : null;
 
   async function sendEmail(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -71,6 +76,7 @@ export function App(): ReactElement {
               <a className="primary" href={pdf} download="hoaintel-review.pdf">
                 Download the report
               </a>
+              {EMAIL_AVAILABLE ? (
               <form className="email" onSubmit={sendEmail}>
                 <input
                   type="email"
@@ -83,6 +89,7 @@ export function App(): ReactElement {
                   Email a copy
                 </button>
               </form>
+              ) : null}
               <p className="fine">{emailNote}</p>
             </div>
           ) : null}

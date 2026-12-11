@@ -45,6 +45,8 @@ export interface HoaintelProps extends StackProps {
   keys?: { anthropic?: string; openai?: string };
   /** A stub model endpoint, for a deployment that must not spend money. */
   modelBase?: string;
+  /** The origin the SPA is served from. CORS for the browser's direct uploads is scoped to it. */
+  publicOrigin?: string;
   /**
    * The AWS endpoint every client in the stack should use. Unset against real AWS; set to Floci's
    * address for a local deployment (§13.1). The application never names an endpoint itself.
@@ -73,6 +75,23 @@ export class HoaintelStack extends Stack {
       // 24-hour artefact has no history worth keeping.
       versioned: false,
       removalPolicy: RemovalPolicy.RETAIN,
+      // The browser uploads straight to S3 (section 5.2), so the bucket has to admit a cross-origin
+      // POST from the page's own origin. Without this the presigned POST is correct and the upload
+      // still fails, in the browser, with a CORS error the server never sees.
+      cors: [
+        {
+          allowedMethods: [
+            s3.HttpMethods.POST,
+            s3.HttpMethods.PUT,
+            s3.HttpMethods.GET,
+            s3.HttpMethods.HEAD,
+          ],
+          allowedOrigins: [props.publicOrigin ?? "*"],
+          allowedHeaders: ["*"],
+          exposedHeaders: ["ETag"],
+          maxAge: 3000,
+        },
+      ],
       lifecycleRules: [
         {
           // Job keys are `jobs/{userId}/{jobId}/…`, so one fixed prefix covers all of them. That is
