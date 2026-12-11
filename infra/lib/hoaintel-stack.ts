@@ -20,6 +20,7 @@ import {
   aws_apigatewayv2_integrations as integrations,
   aws_cloudwatch_actions as cwactions,
   aws_ecr as ecr,
+  aws_ecr_assets as ecrAssets,
   aws_events as events,
   aws_events_targets as targets,
   aws_iam as iam,
@@ -37,6 +38,7 @@ const REPO = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const CODE = join(REPO, "infra", "build", "fn");
 
 export interface HoaintelProps extends StackProps {
+  demo?: boolean;
   /** Hours a job's artifacts survive. Every other prefix is exempt. */
   retentionHours: number;
   /** Reviews allowed to run at once. Must never exceed reserved concurrency. */
@@ -118,14 +120,17 @@ export class HoaintelStack extends Stack {
       functionName: `${this.stackName}-worker`,
       code: props.image
         ? lambda.DockerImageCode.fromEcr(repository, { tagOrDigest: props.image.tag ?? "latest" })
-        : lambda.DockerImageCode.fromImageAsset(REPO, { file: "Dockerfile.lambda" }),
+        : lambda.DockerImageCode.fromImageAsset(REPO, {
+            file: "Dockerfile.lambda",
+            platform: ecrAssets.Platform.LINUX_AMD64,
+          }),
       architecture: lambda.Architecture.X86_64,
       memorySize: 2048,
       // 900 s is the platform ceiling for a function without a capacity provider — Floci refuses a
       // higher value outright, and the CDK validator flags it. The worker's own budget is 840 s.
       timeout: Duration.seconds(900),
       ephemeralStorageSize: Size.mebibytes(2048),
-      reservedConcurrentExecutions: 5,
+      reservedConcurrentExecutions: props.demo ? 2 : 5,
       logGroup: new logs.LogGroup(this, "WorkerLogs", {
         retention: logs.RetentionDays.ONE_MONTH,
         removalPolicy: RemovalPolicy.DESTROY,
@@ -209,6 +214,7 @@ export class HoaintelStack extends Stack {
         S3_BUCKET: bucket.bucketName,
         MAX_ACTIVE_JOBS: String(props.maxActiveJobs),
         WORKER_ARN: worker.functionArn,
+        ...(props.demo ? { HOAINTEL_DEMO_MODE: "1" } : {}),
         ...endpointEnv(props.endpoint),
       },
       logGroup: new logs.LogGroup(this, "ControllerLogs", {
@@ -231,7 +237,20 @@ export class HoaintelStack extends Stack {
 
     const api = new apigw.HttpApi(this, "Api", {
       defaultIntegration: new integrations.HttpLambdaIntegration("ToController", controller),
+      ...(props.demo ? {
+        corsPreflight: {
+          allowOrigins: [props.publicOrigin!],
+          allowMethods: [apigw.CorsHttpMethod.GET, apigw.CorsHttpMethod.POST, apigw.CorsHttpMethod.OPTIONS],
+          allowHeaders: ["content-type", "if-none-match", "x-job-access"],
+          exposeHeaders: ["etag"],
+          maxAge: Duration.minutes(10),
+        },
+      } : {}),
     });
+    if (props.demo) {
+      const stage = api.defaultStage?.node.defaultChild as apigw.CfnStage;
+      stage.defaultRouteSettings = { throttlingRateLimit: 10, throttlingBurstLimit: 20 };
+    }
 
     // ------------------------------------------------------------- the sweeper
     const sweeper = new lambda.Function(this, "Sweeper", {
@@ -265,8 +284,8 @@ export class HoaintelStack extends Stack {
       });
     }
     worker.metricDuration({ statistic: "p99" }).createAlarm(this, "WorkerDurationP99", {
-      // The internal budget is 1,650 s; a p99 within 150 s of it means jobs are being killed.
-      threshold: 1_400_000,
+      // Warn one minute before the worker's 840-second internal budget.
+      threshold: 780_000,
       evaluationPeriods: 1,
     });
     worker

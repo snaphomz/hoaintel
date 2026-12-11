@@ -66,6 +66,7 @@ export function liveDeps(store = new S3Store()): ControllerDeps {
 
   return {
     store,
+    ...(process.env.HOAINTEL_DEMO_MODE === "1" ? { demo: { uploadsPerHour: 12, reviewsPerHour: 4 } } : {}),
     async signUpload(key: string, size: number): Promise<UploadDescriptor> {
       const { url, fields } = await createPresignedPost(s3, {
         Bucket: bucket,
@@ -108,6 +109,7 @@ export function liveDeps(store = new S3Store()): ControllerDeps {
     },
 
     async readAsset(path: string) {
+      if (process.env.HOAINTEL_DEMO_MODE === "1") return null;
       const found = await store.getBytes(`_static${path === "/" ? "/index.html" : path}`);
       return found ? { bytes: found, type: contentType(path) } : null;
     },

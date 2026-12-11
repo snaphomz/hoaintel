@@ -40,10 +40,14 @@ if (local && !/^https?:\/\/(localhost|127\.0\.0\.1|172\.(1[6-9]|2\d|3[01])\.|10\
  * because its bucket is an emulator on this machine.
  */
 const origin = process.env.HOAINTEL_PUBLIC_ORIGIN;
+const demo = process.env.HOAINTEL_DEMO_MODE === "1";
 if (!local && !origin) {
   throw new Error(
     "HOAINTEL_PUBLIC_ORIGIN is required in production: it is the only origin the bucket admits uploads from.",
   );
+}
+if (demo && (!origin || !/^https:\/\/[a-z0-9-]+\.onrender\.com$/.test(origin))) {
+  throw new Error("Demo deployments require an exact HTTPS onrender.com origin");
 }
 
 /** `/hoaintel/` in production, `/hoaintel/local/` locally. A placeholder can then never be the real key. */
@@ -56,9 +60,10 @@ const stack = new HoaintelStack(app, process.env.STACK_NAME ?? "Hoaintel", {
     region: process.env.CDK_DEFAULT_REGION ?? "us-east-1",
   },
   retentionHours: Number(process.env.HOAINTEL_RETENTION_HOURS ?? 24),
+  demo,
   // Must never exceed the worker's reserved concurrency; §7.6 explains why a higher value would pass
   // the controller's check and then throttle silently for six hours.
-  maxActiveJobs: Math.min(Number(process.env.MAX_ACTIVE_JOBS ?? 5), 5),
+  maxActiveJobs: Math.min(Number(process.env.MAX_ACTIVE_JOBS ?? (demo ? 2 : 5)), demo ? 2 : 5),
   ...(withKeys
     ? { keys: { anthropic: `${keyPrefix}anthropic-key`, openai: `${keyPrefix}openai-key` } }
     : {}),

@@ -1,141 +1,140 @@
-# HOAIntel progressive review
+# HOAIntel MVP
 
-Upload one to eight HOA disclosure PDFs. A card appears for each document as its
-quick review finishes, and the packet review follows once every document has been
-read. The result is a buyer PDF alongside the review in the browser.
+Upload up to eight HOA disclosure PDFs. HOAIntel shows findings for each document,
+then produces a packet review, highlighted evidence, and a downloadable buyer
+report.
 
-## Run locally
+Use this guide to run the `deployment_making` branch on your machine. For the
+hosted Render and AWS setup, see the [deployment runbook](DEPLOYMENT.md).
 
-Node 24, Poppler (`pdfinfo`, `pdftotext`, `pdftoppm`), Python 3 with the pinned
-exporter dependencies, and the API keys in `.env`.
+## Run locally with Floci
 
-```sh
-cp .env.example .env          # then set OPENAI_API_KEY and ANTHROPIC_API_KEY
+This setup runs the React site, the controller and worker code in a local Node
+process, and S3 through the [Floci AWS emulator](https://floci.io/floci/getting-started/installation/).
+The default smoke test uses mock model responses and needs no AWS account,
+Render account, or model API keys.
+
+### 1. Install prerequisites
+
+Install Git, Node.js 24 with npm, Docker, Python 3.11 or newer with `venv`,
+and Poppler (`pdfinfo`, `pdftotext`, and `pdftoppm`).
+
+- Ubuntu/Debian: `sudo apt-get install poppler-utils python3-venv`
+- macOS with Homebrew: `brew install poppler python`
+
+Use Bash on macOS or Linux, or Bash in WSL with Docker integration on Windows.
+For a fresh checkout:
+
+```bash
+git clone --branch deployment_making https://github.com/snaphomz/hoaintel.git
+cd hoaintel
+```
+
+From the repository root, install the app dependencies:
+
+```bash
 npm ci
 python3 -m venv .venv
 .venv/bin/python -m pip install -r export/requirements.txt
-npm run build                 # dist/server (TypeScript) and dist/web (Vite)
-node dist/server/index.js     # http://127.0.0.1:8099
 ```
 
-For development, `npm run dev:server` (tsx watch) and `npm run dev:web` (Vite on
-5173, proxying `/api` to 8099) run side by side.
+For the **automated browser smoke test**, also install Chromium:
 
-## How it works
-
-```
-upload ──► pdftotext -layout ──► quick pass (one call per document) ──► card
-             (no OCR)              │
-                                   └─► packet review (one call) ──► citation check ──► PDF
+```bash
+npx playwright install chromium
 ```
 
-**Extraction is text first.** `pdftotext -layout` is free and fast. A page with
-fewer than 200 non-space characters is a candidate for image reading, and pages
-that need it go to the vision model inside the same quick-pass call that writes
-the points. There is no OCR stage: it was measured to cost more CPU than it saved.
+On Linux, use `npx playwright install --with-deps chromium` if Chromium's system
+libraries are missing. The manual browser preview uses your existing browser.
 
-**The two passes are not a funnel.** The quick pass is for the reader's eyes. The
-packet review receives the full extracted text of every document, with the
-quick-pass output as an orientation digest only. On the benchmark packet,
-summaries alone confirmed 7 of 14 citations against 33 of 34 with real page text.
+### 2. Start Floci
 
-**A failed quick pass does not lose the document.** The text layer is stored
-before the model is called, so a document whose quick review fails is still
-included in the packet review, and the card says so.
+Start Docker, then run the same Floci image used by
+[CI](.github/workflows/validate.yml). The port is bound to your machine's
+loopback interface.
 
-**Quotations are checked against the page they cite.** A quote that matches the
-PDF's own text is `matched`. A quote from a page read as an image cannot be
-checked that way and is reported as unconfirmed rather than counted as a failure.
-Each finding carries its own count.
-
-**Coverage is stated, not implied.** Excluded files, unread pages and pages with
-only sparse text are named in the UI, given to the packet review as context, and
-printed on the first page of the buyer PDF.
-
-## Files
-
-| Path | Role |
-|---|---|
-| `server/index.ts` | routing, SSE, static files |
-| `server/jobs.ts` | the queue, the job store, the review, export, retention |
-| `server/config.ts` | every environment value, read once after `.env` |
-| `server/extract.ts` | `pdfinfo`, `pdftotext`, `pdftoppm`, the text/image split |
-| `server/quick.ts` | the quick pass and its streamed point scanner |
-| `server/deep.ts` | the packet review, section tracking, citation checks |
-| `server/snippet.ts` | word boxes, the quote locator, the page SVG |
-| `server/coverage.ts` | per-page routes and packet coverage |
-| `server/access.ts` | the proxy identity and origin policy |
-| `server/exporter.ts` | runs `export/buyer_report.py` |
-| `web/` | the React client |
-| `export/` | the Python buyer-PDF exporter, pinned |
-| `prompts/` | the quick prompt and the analysis rules |
-| `runs/<uuid>/` | per-job input, exports and page cache — never committed |
-
-The server has no runtime npm dependencies. The client is bundled to static files
-by Vite, so the container needs neither `node_modules` nor a bundler.
-
-## Configuration
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `AI_PROVIDER` | `direct` | `direct` or `freeaiapi` |
-| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | — | quick pass / packet review |
-| `QUICK_MODEL` | `gpt-4o-mini` | document cards and page images |
-| `DEEP_MODEL` | `claude-sonnet-5-5` | packet review |
-| `DEEP_MAX_TOKENS` | `25000` | raise it, or a full report truncates |
-| `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` | the provider's own | point at a proxy or a stub |
-| `DOC_TIMEOUT_MS` | `45000` | per-document ceiling, extraction included |
-| `MAX_PAGES_PER_FILE` | `400` | rejected above this |
-| `MAX_VISION_PAGES` | `10` | page images for a document with no text at all |
-| `MIXED_VISION_PAGES` | `0` | page images inside a mostly-text document |
-| `MAX_ACTIVE_JOBS` | `3` | concurrent jobs |
-| `HOAINTEL_RETENTION_HOURS` | `24` | how long a finished run is kept |
-| `HOAINTEL_PROXY_SECRET` | — | required when `HOST` is not loopback |
-| `HOAINTEL_PUBLIC_ORIGIN` | — | required with the secret |
-| `HOAINTEL_RUNS_DIR` | `runs/` | where runs are written |
-| `HOAINTEL_PYTHON` | `.venv/bin/python` | exporter interpreter |
-
-## Shared deployment
-
-The app refuses to bind a non-loopback address unless `HOAINTEL_PROXY_SECRET` (32
-characters or more) and `HOAINTEL_PUBLIC_ORIGIN` are set. In that mode every
-request must arrive through a proxy that replaces `X-HOAIntel-Proxy-Secret` with
-the configured secret and `X-HOAIntel-User` with a verified identity. Jobs belong
-to the identity that created them; anyone else gets 404. `/health` is exempt so a
-platform health check can reach it.
-
-Cloudflare Containers runs this image as-is, behind a Worker and a Durable Object.
-The Worker is the only ingress, which is where the identity comes from, and it
-needs `enableInternet: true` so the container can reach the model APIs. Set a long
-inactivity timeout: a container that sleeps comes back with a fresh disk, so
-`runs/` and the in-memory job list are gone.
-
-```sh
-docker build -t hoaintel .
-docker run -p 8090:8080 \
-  -e HOAINTEL_PROXY_SECRET=... -e HOAINTEL_PUBLIC_ORIGIN=https://review.example.com \
-  -e OPENAI_API_KEY=... -e ANTHROPIC_API_KEY=... hoaintel
+```bash
+docker run --rm -d --name hoaintel-floci \
+  -p 127.0.0.1:4566:4566 \
+  floci/floci@sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5
+docker logs hoaintel-floci
 ```
 
-## Verify
+If Floci is already running locally on port `4566`, reuse it. The test harness
+creates its own bucket using dummy AWS credentials. For this setup, Floci only
+needs to emulate S3, so the container does not require the Docker socket.
 
-```sh
+### 3. Test it or open it in a browser
+
+**Automated check.** Run:
+
+```bash
+AWS_ENDPOINT_URL=http://127.0.0.1:4566 npm run smoke:mock
+```
+
+The test opens Chromium, uploads synthetic PDFs directly to Floci, seals the
+job, and checks progress polling, job isolation, highlighted evidence, and the
+report download. The PDFs are processed by real Poppler and the real Python
+exporter. The LLM responses are fixtures.
+
+**Manual check.** Instead of the automated check, run:
+
+```bash
+HOAINTEL_SMOKE_SERVE=1 \
+AWS_ENDPOINT_URL=http://127.0.0.1:4566 \
+npm run smoke:mock
+```
+
+Open [http://127.0.0.1:4173](http://127.0.0.1:4173) and upload a test PDF.
+The local API listens on `127.0.0.1:8097`. The preview stays running until
+you press Ctrl+C. The findings are sample data in this mode, so they may not
+match your test PDF. In particular, a sample citation may name a page your
+PDF doesn't contain.
+
+Run only one of these modes at a time. If you see `EADDRINUSE` on `4173` or
+`8097`, stop the existing HOAIntel preview before restarting. If uploads fail,
+make sure Floci is running and use `127.0.0.1` in the browser URL as shown.
+When finished, run `docker stop hoaintel-floci` if you started that container.
+
+### Optional: try real model providers locally
+
+Copy `.env.example` to `.env` if you don't already have one. Set
+`OPENAI_API_KEY` and `ANTHROPIC_API_KEY` there, then start the preview with
+both flags:
+
+```bash
+HOAINTEL_SMOKE_SERVE=1 \
+HOAINTEL_LIVE_LLM=true \
+AWS_ENDPOINT_URL=http://127.0.0.1:4566 \
+npm run smoke:mock
+```
+
+The storage and app still run locally. Starting a review sends extracted
+content and selected page images to the model providers and may incur charges.
+Use synthetic or approved test documents. Keep `.env` out of Git.
+
+## What the local check covers
+
+1. The browser creates a job through the controller and uploads PDFs directly
+   to the emulator with presigned S3 forms.
+2. The browser seals the job. The local harness calls the worker handler,
+   which extracts native text and uses a separate OCR stage where needed.
+3. The worker saves cards and final artifacts to Floci. The browser polls the
+   controller, loads highlighted evidence, and downloads the report.
+
+This preview exercises the application flow without deploying CDK or
+provisioning API Gateway, Lambda, IAM, or SSM. It uses an HTTP adapter in the
+test harness for API Gateway behavior and calls the worker locally. Run the
+[hosted verification](DEPLOYMENT.md) separately to check those AWS services
+and the Render origin.
+
+## Development checks
+
+```bash
 npm run typecheck
 npm test
-PDF_CORPUS_DIR=/path/to/the/pdfs npm run smoke
-PDF_CORPUS_DIR=/path/to/the/pdfs npm run smoke -- --bad-key
+npm run build:web
+HOAINTEL_DEMO_MODE=1 HOAINTEL_PUBLIC_ORIGIN=https://example.onrender.com npm run infra:synth
 ```
 
-`npm test` runs two files and never touches the network:
-`server/regression.test.ts` covers the coverage model, the citation checks, the
-quote locator, the streaming scanners and the access policy;
-`server/integration.test.ts` drives the real request handler against a stub model
-and a stub exporter — ownership, partial coverage, event replay, and an export
-retry that must not call a model. The smoke run uses real credentials and the
-real exporter.
-
-## What this is not
-
-No health score, no grade, no accounts, no database. A restart discards the job
-list; finished runs are swept after the retention period. It reads documents and
-cannot inspect the property, and it is not legal advice.
+The last command synthesizes the AWS stack locally. It does not deploy it.

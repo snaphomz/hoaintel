@@ -17,10 +17,11 @@ interface Reply {
   headers: Record<string, string>;
 }
 
-function harness(store: MemoryStore) {
+function harness(store: MemoryStore, demo?: { uploadsPerHour: number; reviewsPerHour: number }) {
   const invoked: { jobId: string; userId: string }[] = [];
   const controller = createController({
     store,
+    demo,
     signUpload: async (key, size) => ({ key, url: `https://s3.example/${key}`, fields: { "content-length-range": `0-${size}` } }),
     signDownload: async (key) => `https://s3.example/${key}?signed`,
     invoke: async (jobId, userId) => void invoked.push({ jobId, userId }),
@@ -31,12 +32,15 @@ function harness(store: MemoryStore) {
   function call(
     method: string,
     url: string,
-    { body = "", token, ifNoneMatch }: { body?: string; token?: string | null; ifNoneMatch?: string } = {},
+    { body = "", token, ifNoneMatch, jobAccess }: {
+      body?: string; token?: string | null; ifNoneMatch?: string; jobAccess?: string;
+    } = {},
   ): Promise<Reply> {
     return new Promise((resolve) => {
       const headers: Record<string, string> = {};
       if (token !== null) headers.authorization = `Bearer ${token ?? TOKEN}`;
       if (ifNoneMatch) headers["if-none-match"] = ifNoneMatch;
+      if (jobAccess) headers["x-job-access"] = jobAccess;
       const req: any = Object.assign(new EventEmitter(), { method, url, headers });
       req[Symbol.asyncIterator] = async function* () {
         if (body) yield Buffer.from(body);
@@ -83,6 +87,36 @@ async function seeded() {
 
 const upload = (count: number) =>
   JSON.stringify({ files: Array.from({ length: count }, (_, index) => ({ name: `document-${index}.pdf`, size: 1000 })) });
+
+test("demo credentials are job-scoped and the hourly budget is shared across controllers", async () => {
+  const store = new MemoryStore();
+  const limits = { uploadsPerHour: 2, reviewsPerHour: 1 };
+  const first = harness(store, limits);
+  const second = harness(store, limits);
+  const create = { body: upload(1), token: null };
+  const [one, two, three] = await Promise.all([
+    first.call("POST", "/api/uploads", create),
+    second.call("POST", "/api/uploads", create),
+    first.call("POST", "/api/uploads", create),
+  ]);
+  const created = [one, two, three].filter((result) => result.status === 201);
+  assert.deepEqual([one, two, three].map((result) => result.status).sort(), [201, 201, 429]);
+  const [a, b] = created.map((result) => result.body);
+  const opts = (jobAccess: string) => ({ jobAccess, token: null });
+  assert.equal((await first.call("GET", `/api/jobs/${a.jobId}/status`, opts(b.jobAccess))).status, 404);
+  assert.equal((await first.call("GET", `/api/jobs/${a.jobId}/status`, opts(a.jobAccess))).status, 200);
+  assert.equal((await first.call("POST", `/api/jobs/${a.jobId}/seal`, opts(a.jobAccess))).status, 400);
+  for (const job of [a, b]) {
+    await store.putBytes(job.uploads[0].key, Buffer.from("%PDF-1.4"), "application/pdf");
+  }
+  const sealed = await Promise.all([
+    first.call("POST", `/api/jobs/${a.jobId}/seal`, opts(a.jobAccess)),
+    second.call("POST", `/api/jobs/${b.jobId}/seal`, opts(b.jobAccess)),
+  ]);
+  assert.deepEqual(sealed.map((result) => result.status).sort(), [202, 429]);
+  assert.equal(first.invoked.length + second.invoked.length, 1);
+  assert.equal((await first.call("POST", `/api/jobs/${a.jobId}/deep/retry`, opts(a.jobAccess))).status, 403);
+});
 
 test("a request without a token is refused, and a request with an unknown token too", async () => {
   const { call } = await seeded();

@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: hoaintel-mvp
+    runtime: static
+    autoDeployTrigger: "off"
+    buildCommand: npm ci --include=dev && npm run build:web
+    staticPublishPath: ./dist/web
+    envVars:
+      - key: NODE_VERSION
+        value: "24.19.0"
+      - key: SKIP_INSTALL_DEPS
+        value: "true"
+      - key: VITE_API_BASE_URL
+        sync: false

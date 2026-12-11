@@ -15,10 +15,11 @@ import {
   pageWordsKey,
   readCard,
   readState,
+  statusKey,
   updateState,
 } from "./job-state.js";
 import { lineRects, locateQuote, type Word } from "./snippet.js";
-import type { ObjectStore } from "./store.js";
+import { Conflict, type ObjectStore } from "./store.js";
 
 export interface UploadDescriptor {
   key: string;
@@ -37,6 +38,7 @@ export interface ControllerDeps {
   /** The built SPA, or null when this deployment has none. */
   readAsset?(path: string): Promise<{ bytes: Uint8Array; type: string } | null>;
   now?(): number;
+  demo?: { uploadsPerHour: number; reviewsPerHour: number };
 }
 
 const json = (res: ServerResponse, status: number, body: unknown): void => {
@@ -61,6 +63,20 @@ export function createController(deps: ControllerDeps) {
     return (await deps.store.list("_index/running/")).length;
   }
 
+  // Conditional writes make the public budget shared across all controller instances.
+  async function takeDemoSlot(kind: "uploads" | "reviews", limit: number): Promise<boolean> {
+    const hour = Math.floor(now() / 3_600_000);
+    for (let slot = 0; slot < limit; slot++) {
+      try {
+        await deps.store.put(`jobs/_demo_limits/${kind}/${hour}/${slot}.json`, {}, { ifNoneMatch: "*" });
+        return true;
+      } catch (error) {
+        if (!(error instanceof Conflict)) throw error;
+      }
+    }
+    return false;
+  }
+
   return async function controller(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname;
@@ -75,16 +91,27 @@ export function createController(deps: ControllerDeps) {
       return void res.end(asset.bytes);
     }
 
-    const identity = await identify(deps.store, req.headers);
+    const create = req.method === "POST" && path === "/api/uploads";
+    const job = /^\/api\/jobs\/([^/]+)(?:\/(.*))?$/.exec(path);
+    const jobId = create ? randomUUID() : job?.[1];
+    const identity = await identify(deps.store, req.headers, deps.demo && jobId ? { jobId, create } : undefined);
     if (!identity) return json(res, 401, { error: "Authentication required" });
+    if (!jobId || !JOB_ID.test(jobId)) return json(res, 404, { error: "Not found" });
     const { userId } = identity;
 
     // POST /api/uploads
-    if (req.method === "POST" && path === "/api/uploads") {
-      const body = JSON.parse((await readBody(req, 64 * 1024)) || "{}") as {
+    if (create) {
+      const raw = await readBody(req, 64 * 1024).catch(() => null);
+      if (raw === null) return json(res, 413, { error: "Body too large" });
+      let body: {
         files?: { name?: unknown; size?: unknown }[];
       };
-      const files = Array.isArray(body.files) ? body.files : [];
+      try {
+        body = JSON.parse(raw || "{}");
+      } catch {
+        return json(res, 400, { error: "Invalid JSON" });
+      }
+      const files = Array.isArray(body?.files) ? body.files : [];
       if (!files.length || files.length > config.maxFiles) {
         return json(res, 400, { error: `Upload 1–${config.maxFiles} PDF files` });
       }
@@ -104,7 +131,9 @@ export function createController(deps: ControllerDeps) {
         return json(res, 429, { error: "There are already reviews in progress. Try again in a minute." });
       }
 
-      const jobId = randomUUID();
+      if (deps.demo && !(await takeDemoSlot("uploads", deps.demo.uploadsPerHour))) {
+        return json(res, 429, { error: "The demo upload limit has been reached. Try again later." });
+      }
       try {
         await createState(deps.store, jobId, userId, now());
       } catch {
@@ -121,13 +150,11 @@ export function createController(deps: ControllerDeps) {
         const key = `jobs/${userId}/${jobId}/inputs/document-${String(file.index).padStart(2, "0")}.pdf`;
         uploads.push(await deps.signUpload(key, file.size));
       }
-      return json(res, 201, { jobId, uploads });
+      res.setHeader("cache-control", "no-store");
+      return json(res, 201, { jobId, uploads, ...(identity.jobAccess ? { jobAccess: identity.jobAccess } : {}) });
     }
 
-    const job = /^\/api\/jobs\/([^/]+)(?:\/(.*))?$/.exec(path);
-    if (!job) return json(res, 404, { error: "Not found" });
-    const jobId = job[1] as string;
-    const rest = job[2] ?? "";
+    const rest = job?.[2] ?? "";
 
     // POST /api/jobs/{id}/seal
     if (req.method === "POST" && rest === "seal") {
@@ -145,12 +172,26 @@ export function createController(deps: ControllerDeps) {
         if (!bytes || Buffer.from(bytes.subarray(0, 5)).toString("latin1") !== "%PDF-") missing.push(file.index);
       }
 
-      await updateState(deps.store, userId, jobId, (state) => ({
-        ...state,
-        status: "queued",
-        sealedAt: new Date(now()).toISOString(),
-        ...(missing.length ? { error: `Not uploaded: ${missing.join(", ")}` } : {}),
-      }));
+      if (deps.demo && missing.length === manifest?.value.files.length) {
+        return json(res, 400, { error: "Upload at least one valid PDF before sealing." });
+      }
+      if (deps.demo && ((await runningCount()) >= config.maxActiveJobs ||
+          !(await takeDemoSlot("reviews", deps.demo.reviewsPerHour)))) {
+        return json(res, 429, { error: "The demo review limit has been reached. Try again later." });
+      }
+      try {
+        const sealedAt = new Date(now()).toISOString();
+        await deps.store.put(statusKey(userId, jobId), {
+          ...found.state,
+          status: "queued",
+          sealedAt,
+          updatedAt: sealedAt,
+          ...(missing.length ? { error: `Not uploaded: ${missing.join(", ")}` } : {}),
+        }, { ifMatch: found.etag });
+      } catch (error) {
+        if (!(error instanceof Conflict)) throw error;
+        return json(res, 409, { error: "The job changed while sealing. Reload to check its status." });
+      }
 
       try {
         await deps.invoke(jobId, userId);
@@ -225,7 +266,13 @@ export function createController(deps: ControllerDeps) {
     }
 
     if (req.method === "GET" && rest === "report") {
-      const url2 = await deps.signDownload(`jobs/${userId}/${jobId}/exports/final-report.pdf`);
+      const key = `jobs/${userId}/${jobId}/exports/final-report.pdf`;
+      if (deps.demo && !(await deps.store.exists(key))) return json(res, 404, { error: "Report unavailable" });
+      const url2 = await deps.signDownload(key, deps.demo ? "hoaintel-review.pdf" : undefined);
+      if (deps.demo) {
+        res.setHeader("cache-control", "no-store");
+        return json(res, 200, { url: url2 });
+      }
       res.writeHead(302, { location: url2 });
       return void res.end();
     }
@@ -234,6 +281,7 @@ export function createController(deps: ControllerDeps) {
     // The worker decides which, from what is already in the bucket, so a retry never repeats a model
     // call whose result is on disk.
     if (req.method === "POST" && rest === "deep/retry") {
+      if (deps.demo) return json(res, 403, { error: "Retries are disabled in the public demo." });
       const live = found.state.status === "running" && (found.state.leaseUntil ?? 0) > now();
       if (live) return json(res, 409, { error: "The review is still running." });
       try {
@@ -254,7 +302,12 @@ export function createController(deps: ControllerDeps) {
       // does no rendering of its own (§5.4).
       const key = pagePngKey(userId, jobId, Number(pageRoute[1]), Number(pageRoute[2]));
       if (!(await deps.store.exists(key))) return json(res, 404, { error: "This page was not rendered" });
-      res.writeHead(302, { location: await deps.signDownload(key) });
+      const location = await deps.signDownload(key);
+      if (deps.demo) {
+        res.setHeader("cache-control", "no-store");
+        return json(res, 200, { url: location });
+      }
+      res.writeHead(302, { location });
       return void res.end();
     }
 

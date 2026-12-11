@@ -4,6 +4,8 @@ runs/
 .venv/
 node_modules/
 dist/
+infra/build/
+infra/cdk.out/
 *.log
 .git/
 .claude/

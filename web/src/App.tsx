@@ -1,4 +1,5 @@
 import { useState, type FormEvent, type ReactElement } from "react";
+import { artifactUrl, isHostedDemo } from "./api.js";
 import { DocumentCard } from "./components/DocumentCard.js";
 import { DropZone } from "./components/DropZone.js";
 import { Rail } from "./components/Rail.js";
@@ -15,6 +16,7 @@ export function App(): ReactElement {
   const [emailNote, setEmailNote] = useState("");
   const [to, setTo] = useState("");
   const [sending, setSending] = useState(false);
+  const [downloadError, setDownloadError] = useState("");
 
   const done = job.files.filter((file) => file.status === "ready").length;
   const pageCount = job.files.reduce((total, file) => total + (file.coverage?.pages_total ?? 0), 0);
@@ -73,9 +75,13 @@ export function App(): ReactElement {
 
           {pdf ? (
             <div className="actions">
-              <a className="primary" href={pdf} download="hoaintel-review.pdf">
-                Download the report
-              </a>
+              {isHostedDemo ? (
+                <button className="primary" onClick={() => {
+                  setDownloadError("");
+                  void artifactUrl(pdf).then((url) => location.assign(url), () => setDownloadError("The report could not be downloaded."));
+                }}>Download the report</button>
+              ) : <a className="primary" href={pdf} download="hoaintel-review.pdf">Download the report</a>}
+              {downloadError && <p role="alert">{downloadError}</p>}
               {EMAIL_AVAILABLE ? (
               <form className="email" onSubmit={sendEmail}>
                 <input

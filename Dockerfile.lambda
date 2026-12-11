@@ -28,7 +28,7 @@ FROM public.ecr.aws/lambda/nodejs:24
 # ships has removed, so `pip` cannot reach PyPI at all. Rather than fight the distro packages, the
 # exporter gets a self-contained interpreter that carries its own OpenSSL — uv's standalone build.
 # `tar` and `gzip` are what uv needs to unpack it.
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv@sha256:c27ad011934a5ce853963fef628d402706dac38f6621bf9ccdae416e8fb225e8 /uv /usr/local/bin/uv
 RUN dnf install -y poppler-utils tar gzip \
  && dnf clean all \
  && rm -rf /var/cache/dnf

@@ -1,59 +1,18 @@
-// Phase 3 end to end: the real worker handler, Floci's S3, a stub model, two PDFs.
-//
-//   AWS_ENDPOINT_URL=http://localhost:4566 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
-//   npx tsx scripts/phase3-e2e.ts
+// Hosted browser flow with the real controller and worker, Floci's S3 and a stub model.
 //
 // Nothing here reaches a real model: the stub answers both provider shapes and records what it was
 // sent, so "the review received the images" is an assertion about bytes that left the process.
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import assert from "node:assert/strict";
+import { chromium } from "playwright";
+import { preview } from "vite";
+import { dense, pdf, reserve } from "./smoke-pdf.js";
 
-// ---------------------------------------------------------------- fixtures
-
-function pdf(pages: { text?: string; drawOnly?: boolean }[]): Buffer {
-  const objects: string[] = [
-    "<< /Type /Catalog /Pages 2 0 R >>",
-    `<< /Type /Pages /Kids [${pages.map((_, index) => `${4 + index * 2} 0 R`).join(" ")}] /Count ${pages.length} >>`,
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-  ];
-  const contents = pages.map((page) => {
-    if (page.drawOnly) {
-      // No text operators at all: this page has no text layer, like a scan.
-      return "0.2 g 40 40 100 100 re f";
-    }
-    // Several short lines, not one long one: pdftotext clips a single line that runs off the page.
-    const words = (page.text ?? "").split(" ");
-    const lines: string[] = [];
-    for (let index = 0; index < words.length; index += 7) lines.push(words.slice(index, index + 7).join(" "));
-    return `BT /F1 12 Tf 50 720 Td ${lines.map((line) => `(${line}) Tj 0 -16 Td`).join(" ")} ET`;
-  });
-  for (const [index, stream] of contents.entries()) {
-    objects.push(
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + index * 2} 0 R >>`,
-    );
-    objects.push(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
-  }
-  let text = "%PDF-1.4\n";
-  const offsets = objects.map((object, index) => {
-    const position = text.length;
-    text += `${index + 1} 0 obj\n${object}\nendobj\n`;
-    return position;
-  });
-  const xref = text.length;
-  text += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  text += offsets.map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`).join("");
-  return Buffer.from(`${text}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+if (!/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(process.env.AWS_ENDPOINT_URL ?? "")) {
+  throw new Error("Set AWS_ENDPOINT_URL to a local S3 emulator.");
 }
 
-const dense =
-  "Special assessment: $18,000 per unit, payable in three installments. " +
-  "The board may levy the assessment without a vote of the membership under section 5.2 of the " +
-  "declaration, subject to the notice requirements described in the bylaws. The association shall " +
-  "give at least thirty days written notice before the first installment becomes due and payable.";
-const reserve =
-  "Reserve fund balance is $240,000 against a fully funded target of $1,100,000. The most recent " +
-  "reserve study recommends an annual contribution that the current budget does not fund in full, " +
-  "which the board acknowledged in the minutes of the annual meeting and in the budget narrative " +
-  "circulated to all owners of record before the fiscal year began.";
+// ---------------------------------------------------------------- fixtures
 
 const native = pdf([{ text: dense }, { text: reserve }]);
 
@@ -140,18 +99,14 @@ const stub = createServer((req: IncomingMessage, res: ServerResponse) => {
       return;
     }
 
-    // A real model transcribes the pages it was shown. The transcriptions are kept short on
-    // purpose, so those pages stay sparse and the review still reads them as images.
-    const sawImages = JSON.stringify(parsed).includes("image_url");
-    const payloadText = sawImages
-      ? JSON.stringify({ ...(JSON.parse(points) as object), page_texts: [
-          { page: 1, text: "Illegible scan." },
-          { page: 2, text: "Illegible scan." },
-          { page: 3, text: "Illegible scan." },
-        ] })
-      : points;
+    // OCR takes a single page and returns JSON. The packet review consumes the transcription.
+    if (parsed.stream !== true && JSON.stringify(parsed).includes("image_url")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "The reserve study was not provided in this packet." } }] }));
+      return;
+    }
     const chunk = {
-      choices: [{ delta: { content: payloadText }, finish_reason: "stop" }],
+      choices: [{ delta: { content: points }, finish_reason: "stop" }],
       usage: { prompt_tokens: 10, completion_tokens: 10 },
     };
     res.writeHead(200, { "content-type": "text/event-stream" });
@@ -159,52 +114,139 @@ const stub = createServer((req: IncomingMessage, res: ServerResponse) => {
   });
 });
 
-await new Promise<void>((resolve) => stub.listen(0, "127.0.0.1", resolve));
-const stubPort = (stub.address() as { port: number }).port;
+const serve = process.env.HOAINTEL_SMOKE_SERVE === "1";
+const liveModels = serve && process.env.HOAINTEL_LIVE_LLM === "true";
+if (!liveModels) await new Promise<void>((resolve) => stub.listen(0, "127.0.0.1", resolve));
+const stubAddress = stub.address();
 
 Object.assign(process.env, {
   AI_PROVIDER: "direct",
-  OPENAI_API_KEY: "fixture",
-  ANTHROPIC_API_KEY: "fixture",
-  HOAINTEL_TEST_MODEL_BASE: `http://127.0.0.1:${stubPort}`,
+  ...(liveModels ? { HOAINTEL_TEST_MODEL_BASE: "" } : {
+    OPENAI_API_KEY: "fixture",
+    ANTHROPIC_API_KEY: "fixture",
+    HOAINTEL_TEST_MODEL_BASE: `http://127.0.0.1:${typeof stubAddress === "object" ? stubAddress?.port : ""}`,
+  }),
   QUICK_MODEL: "gpt-4o-mini",
   DEEP_MODEL: "claude-haiku-5-5",
   DEEP_MAX_TOKENS: "25000",
   MIXED_VISION_PAGES: "0",
-  S3_BUCKET: process.env.S3_BUCKET ?? "hoaintel-phase3",
+  HOAINTEL_DEMO_MODE: "1",
+  AWS_ACCESS_KEY_ID: "test",
+  AWS_SECRET_ACCESS_KEY: "test",
+  S3_BUCKET: `hoaintel-smoke-${Date.now()}`,
   AWS_REGION: "us-east-1",
 });
 
 // ------------------------------------------------------------------ setup
 
-const { CreateBucketCommand, HeadBucketCommand } = await import("@aws-sdk/client-s3");
-const { createState, updateState, markerKey, readState } = await import("../server/job-state.js");
+const { CreateBucketCommand, PutBucketCorsCommand } = await import("@aws-sdk/client-s3");
+const { markerKey, readState } = await import("../server/job-state.js");
 const { S3Store, s3Client } = await import("../server/store.js");
 const { handler } = await import("../server/lambda-worker.js");
+const { createController } = await import("../server/controller.js");
+const { handle, liveDeps } = await import("../server/controller-handler.js");
+if (liveModels) {
+  const { apiKeys } = await import("../server/config.js");
+  if (!apiKeys.openai()?.trim() || !apiKeys.anthropic()?.trim()) {
+    throw new Error("Live preview requires OPENAI_API_KEY and ANTHROPIC_API_KEY.");
+  }
+}
 
 const bucket = process.env.S3_BUCKET as string;
 const client = s3Client();
-try {
-  await client.send(new HeadBucketCommand({ Bucket: bucket }));
-} catch {
-  await client.send(new CreateBucketCommand({ Bucket: bucket }));
-}
-
-const jobId = `e2e-${Date.now().toString(36)}`;
-const userId = "u_e2e";
+await client.send(new CreateBucketCommand({ Bucket: bucket }));
+const origin = "http://127.0.0.1:4173";
+await client.send(new PutBucketCorsCommand({ Bucket: bucket, CORSConfiguration: { CORSRules: [{
+  AllowedOrigins: [origin], AllowedMethods: ["POST", "GET", "HEAD"], AllowedHeaders: ["*"],
+}] } }));
 const store = new S3Store(bucket);
+let jobId = "";
+let userId = "";
+let work: ReturnType<typeof handler> | undefined;
+const controller = createController({
+  ...liveDeps(store),
+  async invoke(id, owner) {
+    if (serve) {
+      void handler({ jobId: id, userId: owner }, { store }).catch((error) => {
+        console.error("Local worker failed:", error);
+      });
+      return;
+    }
+    jobId = id;
+    userId = owner;
+    work = handler({ jobId, userId }, { store });
+  },
+});
+const api = createServer(async (req, res) => {
+  // Emulate API Gateway's HTTP v2 event and managed CORS; the controller and signer are real.
+  res.setHeader("access-control-allow-origin", origin);
+  res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
+  res.setHeader("access-control-allow-headers", "content-type, if-none-match, x-job-access");
+  res.setHeader("access-control-expose-headers", "etag");
+  if (req.method === "OPTIONS") {
+    res.writeHead(204).end();
+    return;
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(Buffer.from(chunk));
+  const url = new URL(req.url ?? "/", origin);
+  const headers = Object.fromEntries(Object.entries(req.headers).map(([key, value]) =>
+    [key, Array.isArray(value) ? value.join(",") : value]));
+  const result = await handle({
+    rawPath: url.pathname, rawQueryString: url.search.slice(1), headers,
+    requestContext: { http: { method: req.method } }, body: Buffer.concat(chunks).toString(),
+  }, controller);
+  res.writeHead(result.statusCode, result.headers);
+  res.end(Buffer.from(result.body, result.isBase64Encoded ? "base64" : "utf8"));
+});
+await new Promise<void>((resolve) => api.listen(8097, "127.0.0.1", resolve));
+const frontend = await preview({ preview: { host: "127.0.0.1", port: 4173, strictPort: true } });
+if (serve) {
+  console.log(`HOAIntel demo preview: ${origin} (local S3 and ${liveModels ? "live OpenAI and Anthropic" : "model fixtures"})`);
+  await new Promise<void>((resolve) => {
+    process.once("SIGINT", resolve);
+    process.once("SIGTERM", resolve);
+  });
+  await frontend.close();
+  api.close();
+  if (stub.listening) stub.close();
+  process.exit(0);
+}
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage({ acceptDownloads: true });
+  await page.goto(origin);
+  await page.locator('input[type="file"]').setInputFiles([
+    { name: "native.pdf", mimeType: "application/pdf", buffer: native },
+    { name: "scanned.pdf", mimeType: "application/pdf", buffer: scanned },
+  ]);
+  const downloadButton = page.getByRole("button", { name: "Download the report" });
+  await downloadButton.waitFor({ timeout: 60_000 });
+  const statusPath = `http://127.0.0.1:8097/api/jobs/${jobId}/status`;
+  assert.equal((await fetch(statusPath)).status, 401);
+  assert.equal((await fetch(statusPath, { headers: { "x-job-access": "x".repeat(43) } })).status, 404);
+  await page.reload();
+  await downloadButton.waitFor();
+  const png = page.waitForResponse((response) => response.url().includes("/pages/") && response.url().includes(".png"));
+  await page.locator(".card summary").filter({ hasText: "Special assessment" }).first().click();
+  assert.equal((await png).status(), 200);
+  const frame = page.locator("object.page-frame");
+  await frame.waitFor();
+  await page.waitForFunction(`Boolean(document.querySelector("object")?.contentDocument?.querySelector('rect[fill-opacity]'))`);
+  const fullSize = await page.getByRole("link", { name: "Open full size" }).getAttribute("href");
+  assert.ok(fullSize);
+  assert.match((await fetch(fullSize)).headers.get("content-type") ?? "", /image\/png/);
+  const downloaded = page.waitForEvent("download");
+  await downloadButton.click();
+  assert.equal(await (await downloaded).failure(), null);
+  console.log("PASS  Browser uploaded directly, polled, rendered highlighted evidence and downloaded the report");
+} finally {
+  await browser.close();
+  await frontend.close();
+  api.close();
+  stub.close();
+}
 const base = `jobs/${userId}/${jobId}`;
-
-const files = [
-  { index: 0, name: "native.pdf", size: native.length },
-  { index: 1, name: "scanned.pdf", size: scanned.length },
-];
-
-await createState(store, jobId, userId);
-await store.put(`${base}/manifest.json`, { jobId, files });
-await store.putBytes(`${base}/inputs/document-00.pdf`, native, "application/pdf");
-await store.putBytes(`${base}/inputs/document-01.pdf`, scanned, "application/pdf");
-await updateState(store, userId, jobId, (state) => ({ ...state, status: "queued", sealedAt: new Date().toISOString() }));
 
 // ------------------------------------------------------------------- run
 
@@ -220,7 +262,7 @@ function check(name: string, ok: boolean, detail = ""): void {
   }
 }
 
-const result = await handler({ jobId, userId }, { now: Date.now });
+const result = await work;
 const finalState = await readState(store, userId, jobId);
 
 const cards = [];
@@ -237,7 +279,7 @@ const deepText = JSON.stringify(deepContent);
 
 // ------------------------------------------------------------- assertions
 
-check("the handler ran and acquired the lease", result.ok === true, JSON.stringify(result));
+check("the handler ran and acquired the lease", result?.ok === true, JSON.stringify(result));
 check("the job reached ready", finalState?.state.status === "ready", String(finalState?.state.status));
 check("both documents are marked complete", JSON.stringify(finalState?.state.completed) === "[0,1]", JSON.stringify(finalState?.state.completed));
 
@@ -260,15 +302,13 @@ check(
 
 check("the review reached the model", deepCalls.length >= 1, `${deepCalls.length} call(s)`);
 check("the review received the native text", deepText.includes("$18,000") && deepText.includes("native.pdf"));
-const labels = deepContent.filter((block) => block.type === "text").map((block) => String(block.text));
-const scannedImages = labels.filter((text) => text.includes("scanned.pdf") && text.includes("(image)")).length;
-const nativeImages = labels.filter((text) => text.includes("native.pdf") && text.includes("(image)")).length;
-check("the review received the scanned pages as images", scannedImages === 3, `${scannedImages} scanned image(s)`);
-check("a text page is not sent as an image", nativeImages === 0, `${nativeImages} native image(s)`);
-check("each image is labelled with its document and page", /scanned\.pdf page \d+ \(image\)/.test(deepText));
+check("the deep review received the OCR transcription", deepText.includes("The reserve study was not provided in this packet."));
+check("already transcribed and native pages are not sent as images", !deepContent.some((block) => block.type === "image"));
 
-const citations = (review?.value as { citations?: { items: unknown[]; visionItems: unknown[] } } | undefined)?.citations;
-check("a quote from an image page is unconfirmed, not failed", (citations?.visionItems.length ?? 0) >= 1 && (citations?.items.length ?? 0) === 1, JSON.stringify({ items: citations?.items.length, vision: citations?.visionItems.length }));
+const citations = (review?.value as { citations?: { items: unknown[]; ocrItems: unknown[] } } | undefined)?.citations;
+check("native and OCR citations are classified separately",
+  citations?.ocrItems.length === 1 && citations.items.length === 1,
+  JSON.stringify({ items: citations?.items.length, ocr: citations?.ocrItems.length }));
 
 check("python produced a PDF", Boolean(pdfBytes && pdfBytes.length > 800), `${pdfBytes?.length ?? 0} bytes`);
 check("the PDF is a valid file", Buffer.from(pdfBytes ?? []).subarray(0, 5).toString("latin1") === "%PDF-");
@@ -282,7 +322,7 @@ const { join } = await import("node:path");
 const run = promisify(execFile);
 const dir = await mkdtemp(join(tmpdir(), "e2e-pdf-"));
 await writeFile(join(dir, "report.pdf"), Buffer.from(pdfBytes ?? []));
-const parsed = await run("../stream-demo/.venv/bin/python", [
+const parsed = await run(process.env.HOAINTEL_PYTHON ?? ".venv/bin/python", [
   "-c",
   "from pypdf import PdfReader; import sys; r=PdfReader(sys.argv[1]); print(len(r.pages))",
   join(dir, "report.pdf"),

@@ -1,10 +1,40 @@
-import type { ReactElement, ReactNode } from "react";
+import { useEffect, useState, type ReactElement, type ReactNode } from "react";
+import { apiFetch, artifactUrl, isHostedDemo } from "../api.js";
 import type { Selection, UiFile } from "../types.js";
 
 export interface ViewerProps {
   jobId: string | null;
   file?: UiFile;
   selection: Selection | null;
+}
+
+function HostedPage({ svg, page }: { svg: string; page: string }): ReactElement {
+  const [source, setSource] = useState("");
+  const [fullSize, setFullSize] = useState("");
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const abort = new AbortController();
+    let objectUrl: string | undefined;
+    void apiFetch(svg, { signal: abort.signal }).then(async (response) => {
+      if (!response.ok) throw new Error("Evidence is unavailable.");
+      const blob = await response.blob();
+      if (abort.signal.aborted) return;
+      objectUrl = URL.createObjectURL(blob);
+      setSource(objectUrl);
+    }).catch(() => { if (!abort.signal.aborted) setFailed(true); });
+    void artifactUrl(page, abort.signal).then((url) => {
+      if (!abort.signal.aborted) setFullSize(url);
+    }).catch(() => {});
+    return () => {
+      abort.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [svg, page]);
+  return <>
+    {fullSize && <a href={fullSize} target="_blank" rel="noopener noreferrer">Open full size</a>}
+    {source ? <object data={source} type="image/svg+xml" className="page-frame" /> :
+      <p className="fine">{failed ? "This evidence page is unavailable." : "Loading cited page…"}</p>}
+  </>;
 }
 
 export function Viewer({ jobId, file, selection }: ViewerProps): ReactElement {
@@ -28,11 +58,12 @@ export function Viewer({ jobId, file, selection }: ViewerProps): ReactElement {
       openHref = `/api/jobs/${jobId}/document/${file.index}/page/${point.page}`;
       // An <object> loads the SVG as a document, so its embedded page image and the
       // highlight both render. An <img> element would not paint it in this browser.
-      body = (
+      body = isHostedDemo ? <HostedPage key={url} svg={url} page={openHref} /> : (
         <object data={`${url}?t=${selection.pointIndex}`} type="image/svg+xml" className="page-frame">
           <p className="fine">The page could not be shown here. Use Open full size.</p>
         </object>
       );
+      if (isHostedDemo) openHref = null;
     }
   }
 

@@ -1,0 +1,60 @@
+name: Deploy MVP
+
+on:
+  workflow_dispatch:
+    inputs:
+      live_llm:
+        description: Run the full deployed browser flow with paid model calls
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hoaintel-mvp-deploy
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    uses: ./.github/workflows/validate.yml
+  deploy:
+    if: github.ref_name == github.event.repository.default_branch
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      HOAINTEL_DEMO_MODE: "1"
+      HOAINTEL_PUBLIC_ORIGIN: ${{ vars.RENDER_ORIGIN }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24.19.0
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Deploy CDK and check API health
+        run: |
+          npm run infra:deploy -- --outputs-file infra/cdk.out/mvp-outputs.json
+          api=$(jq -er '.Hoaintel.ApiUrl' infra/cdk.out/mvp-outputs.json)
+          curl --fail --silent --show-error --retry 5 --max-time 15 "$api/health" | jq -e '.ok == true'
+          echo "HOAINTEL_API_URL=$api" >> "$GITHUB_ENV"
+      - name: Deploy validated commit to Render and wait
+        run: node scripts/deploy-render.mjs
+        env:
+          RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+      - name: Verify deployed browser and S3 upload
+        run: npx tsx scripts/deployed-smoke.ts
+        env:
+          HOAINTEL_LIVE_LLM: ${{ inputs.live_llm }}

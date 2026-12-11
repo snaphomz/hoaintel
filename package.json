@@ -20,6 +20,7 @@
     "infra:deploy": "npm run infra:stage && cdk deploy --require-approval never",
     "infra:destroy": "cdk destroy --require-approval never",
     "deploy:web": "npm run build:web && tsx scripts/upload-static.ts",
+    "smoke:mock": "VITE_API_BASE_URL=http://127.0.0.1:8097 npm run build:web && tsx scripts/phase3-e2e.ts",
     "test:web": "tsx --test scripts/poll.test.ts"
   },
   "repository": {
@@ -52,6 +53,7 @@
     "aws-cdk": "^2.1149.0",
     "aws-cdk-lib": "^2.278.0",
     "constructs": "^10.8.1",
+    "playwright": "1.66.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vite": "^8.4.2"

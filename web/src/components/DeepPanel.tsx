@@ -1,4 +1,5 @@
 import { useState, type ReactElement, type ReactNode } from "react";
+import { isHostedDemo } from "../api.js";
 import type { PacketCoverage, UiDeep } from "../types.js";
 
 const SECTION_LABEL: Record<string, string> = {
@@ -135,7 +136,7 @@ export function DeepPanel({ deep, connectionError, jobStarted, jobId }: DeepPane
           {deep.export.error}
         </p>,
       );
-      if (jobId) children.push(<RetryButton key="retry-export" jobId={jobId} label="Retry PDF export" />);
+      if (jobId && !isHostedDemo) children.push(<RetryButton key="retry-export" jobId={jobId} label="Retry PDF export" />);
     } else if (!deep.export || deep.export.status === "rendering") {
       children.push(
         <p className="fine" key="rendering">
@@ -150,7 +151,7 @@ export function DeepPanel({ deep, connectionError, jobStarted, jobId }: DeepPane
         {deep.error ?? "The packet review failed."}
       </p>,
     );
-    if (jobId) children.push(<RetryButton key="retry" jobId={jobId} label="Retry packet review" />);
+    if (jobId && !isHostedDemo) children.push(<RetryButton key="retry" jobId={jobId} label="Retry packet review" />);
   }
 
   return <div className="deep">{children.filter(Boolean)}</div>;

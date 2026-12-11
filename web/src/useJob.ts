@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { apiFetch, rememberJobAccess } from "./api.js";
 import type { CitationReport, PageCoverage, PacketCoverage, QuickResult, UiDeep, UiFile } from "./types.js";
 import { backoffMs, cadenceMs, pollOnce, type CardSeen, type PollFlags, type PolledCard } from "./poll.js";
 
@@ -84,7 +85,7 @@ export function useJob(): JobState {
     async (id: string): Promise<void> => {
       timer.current = null;
       if (activeJob.current !== id) return;
-      const result = await pollOnce(id, etag.current, seen.current, fetch, flags.current);
+      const result = await pollOnce(id, etag.current, seen.current, apiFetch, flags.current);
       if (activeJob.current !== id) return;
 
       const next = (delay: number) => {
@@ -194,7 +195,7 @@ export function useJob(): JobState {
       let id: string | null = null;
       try {
         // 1. Create the job: the controller returns one presigned POST per file.
-        const response = await fetch("/api/uploads", {
+        const response = await apiFetch("/api/uploads", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ files: selected.map((file) => ({ name: file.name, size: file.size })) }),
@@ -204,6 +205,7 @@ export function useJob(): JobState {
         }
         const created = (await response.json().catch(() => ({}))) as {
           jobId?: string;
+          jobAccess?: string;
           uploads?: { key: string; url: string; fields: Record<string, string> }[];
           error?: string;
         };
@@ -212,6 +214,7 @@ export function useJob(): JobState {
         }
 
         id = created.jobId;
+        if (created.jobAccess) rememberJobAccess(id, created.jobAccess);
         setJobId(id);
         setFiles(
           selected.map((file, index) => ({ index, name: file.name, size: file.size, status: "uploading", livePoints: [] })),
@@ -234,8 +237,19 @@ export function useJob(): JobState {
 
         // 3. Seal: the controller checks each file is a PDF, then starts the worker. Its `missing`
         // list is the only trustworthy statement about what arrived, because the server looked.
-        const sealed = await fetch(`/api/jobs/${id}/seal`, { method: "POST" });
-        if (!sealed.ok) throw new Error("Could not finish the upload.");
+        const sealed = await apiFetch(`/api/jobs/${id}/seal`, { method: "POST" });
+        if (!sealed.ok) {
+          const body = await sealed.json().catch(() => ({})) as { error?: string };
+          if (sealed.status === 429) {
+            setJobId(null);
+            setFiles([]);
+            const url = new URL(location.href);
+            url.searchParams.delete("job");
+            history.replaceState(null, "", url);
+            id = null;
+          }
+          throw new Error(body.error ?? "Could not finish the upload.");
+        }
         const outcome = (await sealed.json().catch(() => ({}))) as { missing?: number[] };
         if (outcome.missing?.length) {
           const missing = outcome.missing;
@@ -261,7 +275,7 @@ export function useJob(): JobState {
     [follow, uploading],
   );
 
-  // A reopened link resumes the poll. Nothing is stored in the browser; the URL carries the job.
+  // A reload resumes polling. Hosted demo access stays in this tab's session storage.
   useEffect(() => {
     const requested = new URLSearchParams(location.search).get("job");
     if (!requested) return;
