@@ -4,14 +4,19 @@ import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
+import type { Emitter } from "./emitter.js";
 
 import { config, apiKeys, deepKey } from "./config.js";
+import { VISION_CONCURRENCY } from "./constants.js";
+import { chooseReviewPages } from "./review-images.js";
+import type { ReviewImage } from "./deep.js";
 import { documentPages, packetCoverage, pageCoverage } from "./coverage.js";
 import { citationStatus, runDeep, verify } from "./deep.js";
-import { classify, extractPageTexts, pdfInfo } from "./extract.js";
+import { classify, extractPageTexts, pdfInfo, renderPagePng } from "./extract.js";
 import { renderBuyerPdf, writeRunDirectory } from "./exporter.js";
+import { failedOf, notAttemptedOf, runOcr, transcriptsOf, type OcrRecord } from "./ocr.js";
 import { runQuick } from "./quick.js";
-import { round, safeName, sseFrame } from "./util.js";
+import { mapBounded, round, safeName, sseFrame, withRetry } from "./util.js";
 import type {
   DeepState,
   DocStatus,
@@ -48,7 +53,7 @@ export interface Job {
   retries: number;
   sealed: boolean;
   pumping: boolean;
-  clients: Set<ServerResponse>;
+  emitter: Emitter;
   sections: string[];
   deep: DeepState;
   files: JobFile[];
@@ -74,25 +79,6 @@ export function claimPageRead(): boolean {
 
 export function releasePageRead(): void {
   pageReads--;
-}
-
-// ------------------------------------------------------------------- events
-
-/** Frames are buffered by Node; only a client this far behind is genuinely dead. */
-const MAX_BUFFERED_BYTES = 32 * 1024 * 1024;
-
-export function emit(job: Job, event: string, data: unknown): void {
-  const frame = sseFrame(event, data);
-  for (const client of job.clients) {
-    try {
-      // Writing through backpressure matters: `deep:ready` is one large frame, and
-      // destroying a client that has not drained it yet loses the whole review.
-      client.write(frame);
-      if (client.writableLength > MAX_BUFFERED_BYTES) client.destroy();
-    } catch {
-      job.clients.delete(client);
-    }
-  }
 }
 
 export interface PublicFile {
@@ -174,18 +160,20 @@ export function snapshot(job: Job, res: ServerResponse): void {
 function setStatus(job: Job, file: JobFile, status: DocStatus, detail?: string): void {
   file.status = status;
   file.detail = detail;
-  emit(job, "doc", { index: file.index, status, detail });
+  job.emitter.doc(file.index, status, detail);
 }
 
 function storeDocument(file: JobFile, pages: ReturnType<typeof documentPages>): void {
   file.coverage = pageCoverage(pages);
-  file.document = pages.some((page) => page.text) ? { filename: file.name, pages } : null;
+  // A document the OCR could not read is still a document: its card states which pages failed and the
+  // review falls back to their images. Only a PDF with no pages at all is not a document (§4.5).
+  file.document = pages.length ? { filename: file.name, pages } : null;
 }
 
 export function failDocument(job: Job, file: JobFile, message: string): void {
   file.status = "error";
   file.error = message;
-  emit(job, "doc:error", {
+  job.emitter.docFailed({
     index: file.index,
     message,
     coverage: file.coverage,
@@ -193,12 +181,20 @@ export function failDocument(job: Job, file: JobFile, message: string): void {
   });
 }
 
+/**
+ * One document, in three stages: extract, OCR, analyse.
+ *
+ * Native text and OCR results remain available to the packet review if quick analysis fails. The stages are
+ * separate because a model asked to transcribe and analyse in one call returned the analysis and no
+ * transcription, and the document was lost (§4.3).
+ */
 async function processOne(job: Job, file: JobFile): Promise<void> {
   const started = performance.now();
   const signal = AbortSignal.timeout(config.docTimeoutMs);
-  let quickStarted = false;
+  let stage: "extract" | "ocr" | "analyse" = "extract";
 
   try {
+    // ---- 1. extraction: the PDF's own text layer, which is also what quotations are checked against
     setStatus(job, file, "extracting", "reading the text layer");
     const info = await pdfInfo(file.path as string, signal);
     if (info.pages > config.maxPages) {
@@ -213,43 +209,83 @@ async function processOne(job: Job, file: JobFile): Promise<void> {
       text,
       chars: text.replace(/\s/g, "").length,
     }));
-    storeDocument(file, documentPages(pages));
-
-    const plan = classify(pages);
-    const visionPages = plan.visionPages;
-
-    const { result, usage } = await runQuick({
-      apiKey: job.apiKeyOverride ?? apiKeys.openai(),
-      useGateway: config.useGateway,
-      model: config.quickModel,
-      file: { index: file.index, name: file.name, path: file.path as string },
-      plan: {
-        mode: plan.mode,
-        textPages: documentPages(pages).filter((page) => page.text),
-        totalPages: pages.length,
-        visionPages,
-      },
-      signal,
-      onStage: ({ status, detail }) => {
-        quickStarted = true;
-        setStatus(job, file, status, detail);
-      },
-      onPoint: (point, index) => emit(job, "doc:point", { index: file.index, pointIndex: index, point }),
-    });
-    signal.throwIfAborted();
-
-    const sentImages = new Set(visionPages.map(({ page }) => page));
-    const vision = new Map(
-      (result.page_texts ?? [])
-        .filter(({ page }) => sentImages.has(page))
-        .map(({ page, text }) => [page, text]),
-    );
-    const sources = documentPages(pages, vision);
-    storeDocument(file, sources);
-    if (!file.document) {
-      failDocument(job, file, "No readable text could be recovered.");
+    if (!pages.length) {
+      file.coverage = pageCoverage([]);
+      failDocument(job, file, "The PDF has no readable pages.");
       return;
     }
+    // The text is durable before any model is asked anything, which is why a failed analysis still
+    // feeds the review.
+    storeDocument(file, documentPages(pages));
+
+    // ---- 2. OCR: the pages with no text layer, one page per request, checkpointed per page
+    stage = "ocr";
+    const plan = classify(pages);
+    const wanted = plan.visionPages.map((page) => page.page);
+    let record: OcrRecord | null = null;
+    if (wanted.length) {
+      setStatus(job, file, "vision", `reading ${wanted.length} page image${wanted.length === 1 ? "" : "s"}`);
+      record = await runOcr({
+        apiKey: job.apiKeyOverride ?? apiKeys.openai(),
+        useGateway: config.useGateway,
+        model: config.quickModel,
+        path: file.path as string,
+        name: file.name,
+        pages: wanted,
+        signal,
+        onStage: (detail) => setStatus(job, file, "vision", detail),
+      });
+    }
+
+    const transcripts = transcriptsOf(record);
+    const sources = documentPages(pages, transcripts, {
+      failed: failedOf(record),
+      notAttempted: notAttemptedOf(record),
+    });
+    storeDocument(file, sources);
+    const ocrUsage = record?.usage ?? { input: 0, output: 0 };
+
+    // ---- 3. analysis: text only, and skipped when there is no text to analyse
+    stage = "analyse";
+    const readable = sources.filter((page) => page.text);
+    let result: QuickResult;
+    let usage: Usage;
+    if (!readable.length) {
+      // No text anywhere: the card still exists, names the pages, and costs no model call.
+      result = {
+        title: file.name,
+        document_type: "other",
+        association: "",
+        period: "",
+        coverage: { note: "No text could be read from this document. Its pages are listed in the coverage." },
+        points: [],
+        mode: "vision",
+        vision_pages: [...transcripts.keys()],
+      };
+      usage = { ...ocrUsage };
+    } else {
+      const answer = await runQuick({
+        apiKey: job.apiKeyOverride ?? apiKeys.openai(),
+        useGateway: config.useGateway,
+        model: config.quickModel,
+        file: { index: file.index, name: file.name, path: file.path as string },
+        plan: {
+          mode: plan.mode,
+          textPages: readable,
+          transcribedPages: [...transcripts.keys()],
+          totalPages: pages.length,
+        },
+        signal,
+        onStage: ({ status, detail }) => setStatus(job, file, status, detail),
+        onPoint: (point, index) => job.emitter.point(file.index, index, point),
+      });
+      result = answer.result;
+      usage = {
+        input: answer.usage.input + ocrUsage.input,
+        output: answer.usage.output + ocrUsage.output,
+      };
+    }
+    signal.throwIfAborted();
 
     result.coverage = { ...result.coverage, ...file.coverage };
     result.points = result.points.map((point) => ({
@@ -257,14 +293,11 @@ async function processOne(job: Job, file: JobFile): Promise<void> {
       citation: citationStatus(point, sources[(point.page ?? 0) - 1]),
     }));
 
-    // The source text stays on the server and is available through the page viewer.
-    delete result.page_texts;
     file.result = result;
     file.usage = usage;
     file.timings = { totalMs: round(performance.now() - started) };
     setStatus(job, file, "ready", "");
-    emit(job, "doc:ready", {
-      index: file.index,
+    job.emitter.card(file.index, {
       result,
       timings: file.timings,
       coverage: file.coverage,
@@ -273,14 +306,16 @@ async function processOne(job: Job, file: JobFile): Promise<void> {
   } catch {
     const message = signal.aborted
       ? "This document reached its processing deadline."
-      : file.document || quickStarted
-        ? "The quick review could not be completed."
-        : "The PDF could not be read.";
+      : stage === "extract"
+        ? "The PDF could not be read."
+        : stage === "ocr"
+          ? "The page images could not be read."
+          : "The quick review could not be completed.";
     failDocument(job, file, message);
   }
 }
 
-async function pump(job: Job): Promise<void> {
+export async function pump(job: Job): Promise<void> {
   if (job.pumping) return;
   job.pumping = true;
   try {
@@ -313,28 +348,63 @@ export async function startDeep(job: Job): Promise<void> {
       ? "No API key is configured for the deep-review provider."
       : "No document could be read.";
     job.deep = { status: "error", error: message, coverage };
-    emit(job, "deep:error", { message, coverage });
+    job.emitter.reviewFailed({ message, coverage });
     return;
   }
 
   job.deep = { status: "running" };
   job.sections = [];
-  emit(job, "deep", { status: "started" });
+  job.emitter.reviewStarted();
   const started = performance.now();
   const quickResults = job.files.map((file) => ({ name: file.name, result: file.result }));
 
+  // The review is the record, so it reads the scanned pages the card could not: up to 40 per
+  // document and 80 per packet, dealt round-robin so one large scan cannot take the whole allowance.
+  // A render failure is not fatal — the review proceeds with whatever pages it has.
+  const paths = new Map(
+    job.files.filter((file) => file.document && file.path).map((file) => [file.name, file.path as string]),
+  );
+  const chosenPages = chooseReviewPages(documents, {
+    perDocument: config.deepVisionPages,
+    perPacket: config.deepVisionPagesTotal,
+  });
+  const images: ReviewImage[] = [];
+  if (chosenPages.length) {
+    const rendered = await mapBounded(chosenPages, VISION_CONCURRENCY, async (choice) => {
+      const path = paths.get(choice.filename);
+      if (!path) return null;
+      try {
+        return { filename: choice.filename, page: choice.page, png: await renderPagePng(path, choice.page) };
+      } catch {
+        return null;
+      }
+    }).catch(() => []);
+    for (const image of rendered) if (image) images.push(image);
+  }
+
   try {
-    const { report, usage } = await runDeep({
+    const { report, usage } = await withRetry(async () => runDeep({
       apiKey: key,
       model: config.deepModel,
       documents,
       quickResults,
       coverage,
+      images,
       onSection: (section) => {
         job.sections.push(section);
-        emit(job, "deep:section", { section });
+        job.emitter.section(section);
       },
-    });
+    }), { attempts: 3 });
+
+    // Mark every page the review saw as an image before verifying. Without this the pages carry
+    // route `empty` from extraction, the text-layer test fails, and every quotation from them would
+    // be recorded as a failed citation rather than an unconfirmed one.
+    for (const image of images) {
+      const document = documents.find((entry) => entry.filename === image.filename);
+      const page = document?.pages.find((entry) => entry.page === image.page);
+      if (page) page.imageRead = true;
+    }
+
     const citations = verify(report, documents);
 
     job.deep = {
@@ -346,19 +416,19 @@ export async function startDeep(job: Job): Promise<void> {
       ms: round(performance.now() - started),
       export: { status: "rendering" },
     };
-    emit(job, "deep:ready", deepPayload(job.deep));
+    job.emitter.review(deepPayload(job.deep));
     await render(job);
   } catch {
     const message = "The packet review could not be completed. You can retry it.";
     job.deep = { status: "error", error: message, coverage };
-    emit(job, "deep:error", { message, coverage });
+    job.emitter.reviewFailed({ message, coverage });
   }
 }
 
 export async function render(job: Job): Promise<void> {
   const review = job.deep;
   review.export = { status: "rendering" };
-  emit(job, "export", exportPayload(job));
+  job.emitter.exportState(exportPayload(job));
 
   const attempt = join(job.directory, "exports", randomUUID());
   const output = join(attempt, "report.pdf");
@@ -377,8 +447,8 @@ export async function render(job: Job): Promise<void> {
     await rm(attempt, { recursive: true, force: true }).catch(() => {});
     review.export = { status: "error", error: "The review is ready, but the PDF could not be rendered." };
   }
-  emit(job, "export", exportPayload(job));
-  if (review.export.status === "ready") emit(job, "done", exportPayload(job));
+  job.emitter.exportState(exportPayload(job));
+  if (review.export.status === "ready") job.emitter.done(exportPayload(job));
 }
 
 export function schedulePump(job: Job): void {
@@ -388,7 +458,7 @@ export function schedulePump(job: Job): void {
     const message = "The job could not be processed.";
     const coverage: PacketCoverage = packetCoverage(job.files);
     job.deep = { status: "error", error: message, coverage };
-    emit(job, "deep:error", { message, coverage });
+    job.emitter.reviewFailed({ message, coverage });
   });
 }
 
@@ -407,9 +477,7 @@ export async function expireRuns(): Promise<void> {
   const now = Date.now();
   for (const job of jobs.values()) {
     if (job.pumping || job.inFlight || (job.active && job.sealed) || job.expiresAt > now) continue;
-    for (const client of job.clients) {
-      client.end(sseFrame("expired", {}));
-    }
+    job.emitter.expired();
     jobs.delete(job.id);
     await rm(job.directory, { recursive: true, force: true }).catch(() => {});
   }

@@ -10,7 +10,12 @@ export type DocStatus =
   | "ready"
   | "error";
 
-export type CitationStatus = "matched" | "image_unconfirmed" | "not_matched" | "missing";
+export type CitationStatus =
+  | "matched"
+  | "ocr_unconfirmed"
+  | "image_unconfirmed"
+  | "not_matched"
+  | "missing";
 
 export interface Figure {
   label: string;
@@ -72,6 +77,7 @@ export interface CitationItem {
 export interface FindingSummary {
   title: string;
   matched: number;
+  ocrUnconfirmed?: number;
   imageUnconfirmed: number;
   total: number;
 }
@@ -79,6 +85,8 @@ export interface FindingSummary {
 export interface CitationReport {
   items: CitationItem[];
   visionItems: { filename: string; page: number; quote: string }[];
+  /** Quotes read off a scan by the OCR stage: matched, but not against the PDF's own text. */
+  ocrUnconfirmed?: number;
   confirmed: number;
   total: number;
   findings: FindingSummary[];
