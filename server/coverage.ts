@@ -10,36 +10,20 @@ import type {
   PageSource,
 } from "./types.js";
 
-/** What the OCR stage did with each page, so the reason a page has no text survives into coverage. */
-export interface OcrOutcome {
-  failed?: readonly number[];
-  notAttempted?: readonly number[];
-}
-
 /**
  * Native text is always kept. A page transcribed from its image carries both: the
  * transcription for the review, and the original text layer for quotation checks.
  */
 export function documentPages(
   pages: readonly ExtractedPage[],
-  transcripts: ReadonlyMap<number, string> = new Map(),
-  ocr: OcrOutcome = {},
+  vision: ReadonlyMap<number, string> = new Map(),
 ): PageSource[] {
-  const failed = new Set(ocr.failed ?? []);
-  const notAttempted = new Set(ocr.notAttempted ?? []);
-
   return pages.map(({ page, text: nativeText, chars }) => {
-    const transcript = transcripts.get(page);
-    const route = transcript ? "ocr" : nativeText ? "native" : "empty";
+    const transcript = vision.get(page);
+    const route = transcript ? "vision" : nativeText ? "native" : "empty";
     const flags: string[] = [];
-    if (!transcript) {
-      if (failed.has(page)) flags.push("ocr_failed");
-      else if (notAttempted.has(page)) flags.push("ocr_not_attempted");
-      if (!nativeText && chars < MIN_TEXT_CHARS && !failed.has(page) && !notAttempted.has(page)) {
-        flags.push("no_readable_text");
-      } else if (nativeText && chars < MIN_TEXT_CHARS) {
-        flags.push("sparse_text_only");
-      }
+    if (!transcript && chars < MIN_TEXT_CHARS) {
+      flags.push(nativeText ? "sparse_text_only" : "no_readable_text");
     }
     const text =
       transcript && nativeText
@@ -50,17 +34,11 @@ export function documentPages(
 }
 
 export function pageCoverage(pages: readonly PageSource[]): PageCoverage {
-  const flagged = (flag: string): number[] =>
-    pages.filter((page) => page.flags.includes(flag)).map(({ page }) => page);
-
   return {
     pages_total: pages.length,
-    // A page read as an image has no text and is still read; that is what imageRead records.
-    pages_read: pages.filter((page) => page.text || page.imageRead).length,
-    unread_pages: pages.filter((page) => !page.text && !page.imageRead).map(({ page }) => page),
-    sparse_pages: flagged("sparse_text_only"),
-    failed_pages: flagged("ocr_failed"),
-    not_attempted_pages: flagged("ocr_not_attempted"),
+    pages_read: pages.filter((page) => page.text).length,
+    unread_pages: pages.filter((page) => !page.text).map(({ page }) => page),
+    sparse_pages: pages.filter((page) => page.flags.includes("sparse_text_only")).map(({ page }) => page),
   };
 }
 
@@ -96,12 +74,6 @@ export function formatCoverage(coverage: PacketCoverage): string {
       if (doc.unread_pages.length) parts.push(`Unread pages: ${doc.unread_pages.join(", ")}`);
       if (doc.sparse_pages.length) {
         parts.push(`Sparse text only, image not confirmed: ${doc.sparse_pages.join(", ")}`);
-      }
-      if (doc.failed_pages?.length) {
-        parts.push(`Pages that would not transcribe: ${doc.failed_pages.join(", ")}`);
-      }
-      if (doc.not_attempted_pages?.length) {
-        parts.push(`Pages past the OCR allowance, never attempted: ${doc.not_attempted_pages.join(", ")}`);
       }
       return parts.join(". ");
     })

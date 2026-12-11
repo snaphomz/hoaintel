@@ -25,14 +25,14 @@ For development, `npm run dev:server` (tsx watch) and `npm run dev:web` (Vite on
 
 ```
 upload ──► pdftotext -layout ──► quick pass (one call per document) ──► card
-        (OCR as needed)            │
+             (no OCR)              │
                                    └─► packet review (one call) ──► citation check ──► PDF
 ```
 
-**Extraction is text first.** `pdftotext -layout` reads the native text. A page
-with fewer than 200 non-space characters can qualify for OCR. A separate model
-call transcribes each selected page before the text-only quick review. The
-packet review may use selected page images when there is no usable text.
+**Extraction is text first.** `pdftotext -layout` is free and fast. A page with
+fewer than 200 non-space characters is a candidate for image reading, and pages
+that need it go to the vision model inside the same quick-pass call that writes
+the points. There is no OCR stage: it was measured to cost more CPU than it saved.
 
 **The two passes are not a funnel.** The quick pass is for the reader's eyes. The
 packet review receives the full extracted text of every document, with the
@@ -84,10 +84,10 @@ by Vite, so the container needs neither `node_modules` nor a bundler.
 | `DEEP_MODEL` | `claude-sonnet-5-5` | packet review |
 | `DEEP_MAX_TOKENS` | `25000` | raise it, or a full report truncates |
 | `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` | the provider's own | point at a proxy or a stub |
-| `DOC_TIMEOUT_MS` | `300000` | per-document ceiling, including extraction and OCR |
+| `DOC_TIMEOUT_MS` | `45000` | per-document ceiling, extraction included |
 | `MAX_PAGES_PER_FILE` | `400` | rejected above this |
-| `OCR_PAGES_PER_DOCUMENT` | `10` | OCR page limit for a sparse or scanned document |
-| `MIXED_VISION_PAGES` | `0` | OCR page limit inside a document that also has native text |
+| `MAX_VISION_PAGES` | `10` | page images for a document with no text at all |
+| `MIXED_VISION_PAGES` | `0` | page images inside a mostly-text document |
 | `MAX_ACTIVE_JOBS` | `3` | concurrent jobs |
 | `HOAINTEL_RETENTION_HOURS` | `24` | how long a finished run is kept |
 | `HOAINTEL_PROXY_SECRET` | — | required when `HOST` is not loopback |

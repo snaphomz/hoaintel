@@ -1,19 +1,16 @@
 /** Domain types shared by the server. The web app keeps its own copy in web/src/types.ts. */
 
-/** How a page's text arrived. An image the review was shown is a flag on the page, not a route. */
-export type PageRoute = "native" | "ocr" | "empty";
+export type PageRoute = "native" | "vision" | "empty";
 
 /** One page of one document, as the review sees it. */
 export interface PageSource {
   page: number;
-  /** Native text, plus any OCR transcription appended under its own heading. */
+  /** Native text, plus any image transcription appended under its own heading. */
   text: string;
   route: PageRoute;
   flags: string[];
   /** The PDF's own text layer for this page. Quotation checks run against this, never against a transcription. */
   nativeText: string;
-  /** True when the packet review was shown this page as an image, so its quotes cannot be verified. */
-  imageRead?: boolean;
 }
 
 export interface ExtractedPage {
@@ -27,10 +24,6 @@ export interface PageCoverage {
   pages_read: number;
   unread_pages: number[];
   sparse_pages: number[];
-  /** Pages the OCR stage tried and could not read. A broken page, not a budget decision. */
-  failed_pages?: number[];
-  /** Pages the OCR allowance did not reach. A budget decision, not a broken page. */
-  not_attempted_pages?: number[];
 }
 
 export interface DocumentCoverage extends PageCoverage {
@@ -48,12 +41,7 @@ export interface DocumentSource {
   pages: PageSource[];
 }
 
-export type CitationStatus =
-  | "matched"
-  | "ocr_unconfirmed"
-  | "image_unconfirmed"
-  | "not_matched"
-  | "missing";
+export type CitationStatus = "matched" | "image_unconfirmed" | "not_matched" | "missing";
 
 export type Severity = "high" | "medium" | "low" | "none";
 
@@ -86,10 +74,9 @@ export interface QuickResult {
   period: string;
   coverage: { note: string } & Partial<PageCoverage>;
   points: Point[];
-  /** How the document was read: `text` when every page carried its own text, `vision` when any page
-   *  needed transcription. The name is kept so a stored card keeps its shape. */
+  /** Dropped before the result leaves the server: the text is only needed for citation checks. */
+  page_texts?: PageText[];
   mode: "text" | "vision";
-  /** Pages that were transcribed from an image by the OCR stage. */
   vision_pages: number[];
 }
 
@@ -115,7 +102,6 @@ export interface VisionCitation {
 export interface FindingCitationSummary {
   title: string;
   matched: number;
-  ocrUnconfirmed: number;
   imageUnconfirmed: number;
   total: number;
 }
@@ -123,9 +109,6 @@ export interface FindingCitationSummary {
 export interface CitationReport {
   items: CitationItem[];
   visionItems: VisionCitation[];
-  /** Quotes carried only by a transcription: the page was read, but not by its own text layer. */
-  ocrItems: VisionCitation[];
-  ocrUnconfirmed: number;
   confirmed: number;
   total: number;
   findings: FindingCitationSummary[];

@@ -1,4 +1,6 @@
-// Native PDF text extraction and rendering for pages that need OCR.
+// Native PDF text, plus page images for pages that have none of their own.
+// No OCR stage: a page without text is read by the vision model as part of the
+// quick pass, using the same call that writes the points.
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -79,7 +81,7 @@ export interface ClassifiedPlan {
   mode: "text" | "vision";
   /** Pages that carry some native text. Every one of them is kept. */
   textPages: ExtractedPage[];
-  /** Pages too sparse to trust: least text first, then nearest the middle of the document. */
+  /** Pages too sparse to trust, least text first, capped. */
   visionPages: ExtractedPage[];
 }
 
@@ -91,26 +93,15 @@ export interface ClassifiedPlan {
  */
 export function classify(
   pages: readonly ExtractedPage[],
-  { mixedVisionPages = config.mixedVisionPages, ocrPages = config.ocrPagesPerDocument } = {},
+  { mixedVisionPages = config.mixedVisionPages, maxVisionPages = config.maxVisionPages } = {},
 ): ClassifiedPlan {
   const textPages = pages.filter((page) => page.chars > 0);
   const sparsePages = pages.filter((page) => page.chars < MIN_TEXT_CHARS);
   const mostlyScanned = sparsePages.length === pages.length;
-
-  // The middle of a packet holds its substance. A cover sheet, a table of contents and the
-  // signature block sit at the ends, so when a scan gives every page the same amount of text —
-  // none — the choice must not fall back to page order and read the least informative tenth.
-  // A page nearer the middle wins; the distance is measured from the centre of the document.
-  const centre = (pages.length + 1) / 2;
-  const fromMiddle = (page: ExtractedPage): number => Math.abs(page.page - centre);
-
   const chosen = sparsePages
     .slice()
-    .sort((a, b) => a.chars - b.chars || fromMiddle(a) - fromMiddle(b))
-    .slice(0, mostlyScanned ? ocrPages : mixedVisionPages)
-    // Read them in page order, so the prompt and the images follow the document.
-    .sort((a, b) => a.page - b.page);
-
+    .sort((a, b) => a.chars - b.chars)
+    .slice(0, mostlyScanned ? maxVisionPages : mixedVisionPages);
   return {
     mode: textPages.length ? "text" : "vision",
     textPages,

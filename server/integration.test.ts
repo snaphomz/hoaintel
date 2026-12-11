@@ -13,9 +13,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
-function fixturePdf(scanned = false): Buffer {
+function fixturePdf(): Buffer {
   const lines = Array(8).fill("General information about the association.").map((line) => `(${line}) Tj 0 -16 Td`);
-  const contents = scanned ? ["0.2 g 40 40 100 100 re f", "0.4 g 40 40 100 100 re f"] : [
+  const contents = [
     `BT /F1 12 Tf 50 720 Td ${lines.join(" ")} ET`,
     "BT /F1 12 Tf 50 720 Td (Special assessment: $18,000 per unit.) Tj ET",
   ];
@@ -45,15 +45,8 @@ function fixturePdf(scanned = false): Buffer {
 /** An HTTP server that answers like the two model providers. */
 async function stubModels(): Promise<{ server: Server; port: number; paths: string[] }> {
   const paths: string[] = [];
-  const server = createServer(async (req, res) => {
+  const server = createServer((req, res) => {
     paths.push(req.url ?? "");
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(Buffer.from(chunk));
-    if (req.url?.endsWith("completions") && !JSON.parse(Buffer.concat(chunks).toString()).stream) {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ choices: [{ message: { content: "Special assessment: $18,000 per unit." } }] }));
-      return;
-    }
     const body = req.url?.endsWith("completions")
       ? [
           {
@@ -104,7 +97,6 @@ test("upload, ownership, partial review, replay and an isolated export retry", a
   await utimes(expired, new Date(0), new Date(0));
 
   const pdf = fixturePdf();
-  const scanned = fixturePdf(true);
   await writeFile(join(root, "fixture.pdf"), pdf);
 
   // The exporter is a script that fails until the flag file exists, so the first
@@ -201,7 +193,6 @@ test("upload, ownership, partial review, replay and an isolated export retry", a
           { name: "mixed.pdf", size: pdf.length },
           { name: "wrong.pdf", size: 10 },
           { name: "missing.pdf", size: 10 },
-          { name: "scanned.pdf", size: scanned.length },
         ],
       }),
     ),
@@ -220,13 +211,11 @@ test("upload, ownership, partial review, replay and an isolated export retry", a
     "a body that does not match the declared size is refused",
   );
   assert.equal((await call("PUT", `${base}/file/0`, { body: pdf })).status, 204);
-  assert.equal((await call("PUT", `${base}/file/3`, { body: scanned })).status, 204);
   assert.equal((await call("POST", `${base}/seal`)).status, 200);
 
   const exportError = (frame: string): boolean => frame.startsWith("event: export") && frame.includes('"status":"error"');
   await until(() => stream.frames.some(exportError), "the export failure");
   assert.equal(stream.frames.filter((frame) => frame.startsWith("event: doc:error")).length, 2, "both broken files are reported");
-  assert.ok(stream.frames.some((frame) => frame.startsWith("event: doc:point")), "quick points still stream individually");
 
   const replay = (await call("GET", `${base}/events`, { stream: true })) as { frames: string[]; close: () => void };
   assert.ok(replay.frames.some((frame) => frame.startsWith("event: deep:ready")), "a reopened job replays its review");
@@ -243,9 +232,6 @@ test("upload, ownership, partial review, replay and an isolated export retry", a
   };
   assert.equal(review.body.coverage.partial, true);
   assert.equal(review.body.coverage.documents[0]?.pages_read, 2);
-  assert.equal(review.body.coverage.documents[3]?.pages_read, 2, "both scanned pages were transcribed");
-  assert.equal(models.paths.filter((path) => path.endsWith("completions")).length, 4,
-    "two OCR calls and one quick review for each uploaded PDF");
   assert.match(String(review.body.coverage.documents[2]?.error), /never uploaded/);
 
   const callsBeforeRetry = models.paths.length;

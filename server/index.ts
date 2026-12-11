@@ -7,13 +7,13 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
 import { accessPolicy, type AccessPolicy } from "./access.js";
-import { SseEmitter } from "./emitter.js";
 import { apiKeys, config } from "./config.js";
 import { deliver, validAddress } from "./email.js";
 import {
   activeCount,
   claimPageRead,
   createJobDirectory,
+  emit,
   expireRuns,
   failDocument,
   finishJob,
@@ -165,7 +165,7 @@ async function handle(
       retries: 0,
       sealed: false,
       pumping: false,
-      emitter: new SseEmitter(),
+      clients: new Set(),
       sections: [],
       deep: { status: "idle" },
       apiKeyOverride: !policy.restricted && body.options?.failOpenai ? "sk-invalid-for-test" : undefined,
@@ -209,7 +209,7 @@ async function handle(
       file.path = await writeUpload(job, file, bytes);
       file.status = "queued";
       job.expiresAt = Date.now() + config.uploadTtlMs;
-      job.emitter.doc(file.index, "queued");
+      emit(job, "doc", { index: file.index, status: "queued" });
       return sendJson(res, 204, {});
     } catch (error) {
       const status = (error as { status?: number }).status ?? 500;
@@ -235,7 +235,7 @@ async function handle(
       if (file.status === "awaiting") {
         file.status = "error";
         file.error = "This file was never uploaded.";
-        job.emitter.docFailed({
+        emit(job, "doc:error", {
           index: file.index,
           message: file.error,
           coverage: file.coverage,
@@ -251,7 +251,7 @@ async function handle(
   if (req.method === "GET" && eventsRoute) {
     const job = jobOr404(res, eventsRoute[1] as string, owner);
     if (!job) return;
-    if (job.emitter.viewers() >= config.maxEventClients) {
+    if (job.clients.size >= config.maxEventClients) {
       return sendJson(res, 429, { error: "Too many viewers for this job" });
     }
     res.writeHead(200, {
@@ -261,9 +261,9 @@ async function handle(
       "x-accel-buffering": "no",
     });
     res.write(": connected\n\n");
-    job.emitter.attach(res);
+    job.clients.add(res);
     snapshot(job, res);
-    res.on("close", () => job.emitter.detach(res));
+    res.on("close", () => job.clients.delete(res));
     return;
   }
 
@@ -482,7 +482,15 @@ if (isMain) {
   const server = createServer(createHandler(policy));
 
   setInterval(() => {
-    for (const job of jobs.values()) job.emitter.ping();
+    for (const job of jobs.values()) {
+      for (const client of job.clients) {
+        try {
+          client.write(": ping\n\n");
+        } catch {
+          job.clients.delete(client);
+        }
+      }
+    }
   }, 15_000).unref();
 
   setInterval(() => {

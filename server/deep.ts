@@ -193,11 +193,7 @@ export function citationStatus(
   if (quote.length < 12 || !Number.isSafeInteger(source?.page) || !page) return "missing";
   const nativeText = page.nativeText || (page.route === "native" ? page.text : "");
   if (nativeText && normalizeCitation(nativeText).includes(quote)) return "matched";
-  // Read by the OCR stage but not by the page's own text layer: the quote is really there, and it is
-  // still not the PDF's word. `matched` stays reserved for the text layer (§4.5).
-  if (page.route === "ocr" && normalizeCitation(page.text).includes(quote)) return "ocr_unconfirmed";
-  // Shown to the review as an image and never transcribed: nothing to check against.
-  if (page.imageRead) return "image_unconfirmed";
+  if (page.route === "vision") return "image_unconfirmed";
   return "not_matched";
 }
 
@@ -207,7 +203,6 @@ export function verify(report: ReviewReport, documents: readonly DocumentSource[
   );
   const items: CitationItem[] = [];
   const visionItems: VisionCitation[] = [];
-  const ocrItems: VisionCitation[] = [];
   const sourceStatus = (source: { filename?: unknown; page?: unknown; quote?: unknown } | undefined): CitationStatus =>
     citationStatus(source, byName.get(String(source?.filename))?.get(Number(source?.page)));
 
@@ -227,9 +222,7 @@ export function verify(report: ReviewReport, documents: readonly DocumentSource[
       };
       const page = byName.get(record.filename)?.get(record.page);
       const status = citationStatus(record, page);
-      if (status === "ocr_unconfirmed" && page) {
-        ocrItems.push({ ...record, route: page.route });
-      } else if (status === "image_unconfirmed" && page) {
+      if (status === "image_unconfirmed" && page) {
         visionItems.push({ ...record, route: page.route });
       } else {
         items.push({ ...record, confirmed: status === "matched" });
@@ -248,7 +241,6 @@ export function verify(report: ReviewReport, documents: readonly DocumentSource[
     return {
       title: typeof entry.rule_title === "string" ? entry.rule_title : "Untitled finding",
       matched: statuses.filter((status) => status === "matched").length,
-      ocrUnconfirmed: statuses.filter((status) => status === "ocr_unconfirmed").length,
       imageUnconfirmed: statuses.filter((status) => status === "image_unconfirmed").length,
       total: evidence.length,
     };
@@ -257,8 +249,6 @@ export function verify(report: ReviewReport, documents: readonly DocumentSource[
   return {
     items,
     visionItems,
-    ocrItems,
-    ocrUnconfirmed: ocrItems.length,
     confirmed: items.filter((item) => item.confirmed).length,
     total: items.length,
     findings,
@@ -290,13 +280,6 @@ async function post(
   return response;
 }
 
-/** A page the review is shown as an image, already rendered. */
-export interface ReviewImage {
-  filename: string;
-  page: number;
-  png: Buffer;
-}
-
 export interface DeepOptions {
   apiKey: string;
   model: string;
@@ -304,8 +287,6 @@ export interface DeepOptions {
   quickResults: { name: string; result?: QuickResult | null }[];
   coverage: PacketCoverage;
   onSection: (section: string) => void;
-  /** Scanned pages the review reads directly. Empty for a text-only packet. */
-  images?: ReviewImage[];
 }
 
 export async function runDeep({
@@ -315,7 +296,6 @@ export async function runDeep({
   quickResults,
   coverage,
   onSection,
-  images = [],
 }: DeepOptions): Promise<{ report: ReviewReport; usage: Usage }> {
   const chars = documents.reduce(
     (total, document) => total + document.pages.reduce((sum, page) => sum + (page.text?.length ?? 0), 0),
@@ -337,29 +317,12 @@ export async function runDeep({
       documents.map((document, index) => `${index + 1}. filename="${document.filename}" — ${document.pages.length} pages`).join("\n"),
     );
 
-  const blocks: Record<string, unknown>[] = [
+  const blocks = [
     ...documents.map((document) => asText(document)),
     digest(quickResults),
     `COVERAGE FROM THE PDF PIPELINE\n${formatCoverage(coverage)}\nState coverage gaps explicitly and draw no conclusions from omitted content.`,
     instruction,
-  ].map((text) => ({ type: "text", text }));
-
-  // The pages are attached after the text, each labelled, so the review can cite them by page. An
-  // image is not measured in characters, so the caller has already capped how many travel.
-  for (const image of images) {
-    blocks.push({ type: "text", text: `--- ${image.filename} page ${image.page} (image) ---` });
-    blocks.push(
-      /^(gpt-|openai\/)/.test(model)
-        ? {
-            type: "image_url",
-            image_url: { url: `data:image/png;base64,${image.png.toString("base64")}`, detail: "high" },
-          }
-        : {
-            type: "image",
-            source: { type: "base64", media_type: "image/png", data: image.png.toString("base64") },
-          },
-    );
-  }
+  ].map((text) => ({ type: "text" as const, text }));
 
   let text = "";
   let stopped = false;
