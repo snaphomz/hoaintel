@@ -14,7 +14,8 @@ import { documentPages, packetCoverage, pageCoverage } from "./coverage.js";
 import { citationStatus, runDeep, verify } from "./deep.js";
 import { classify, extractPageTexts, pdfInfo, renderPagePng } from "./extract.js";
 import { renderBuyerPdf, writeRunDirectory } from "./exporter.js";
-import { failedOf, notAttemptedOf, runOcr, transcriptsOf, type OcrRecord } from "./ocr.js";
+import { runOcr, recordsOf, transcriptsOf, failedOf, notAttemptedOf, type OcrRecord } from "./ocr.js";
+import { judge, judgeTranscription, readScope, refusalReason } from "./scope.js";
 import { runQuick } from "./quick.js";
 import { mapBounded, round, safeName, sseFrame, withRetry } from "./util.js";
 import type {
@@ -223,6 +224,18 @@ export async function processOne(job: Job, file: JobFile, deps: DocumentDeps = {
       failDocument(job, file, "The PDF has no readable pages.");
       return;
     }
+
+    // ---- 1b. scope: an association record, or not?
+    // Before the first page image is rendered and before any model is called. A file that carries no
+    // association vocabulary is refused here, so a resume or a property report costs nothing. A scan
+    // has no text to judge, so it passes as `unknown` and is judged from a page image in the OCR stage.
+    const scope = readScope(pages);
+    if (!judge(scope)) {
+      file.coverage = pageCoverage([]);
+      failDocument(job, file, refusalReason(scope));
+      return;
+    }
+
     // The text is durable before any model is asked anything, which is why a failed analysis still
     // feeds the review.
     storeDocument(file, documentPages(pages));
@@ -233,19 +246,39 @@ export async function processOne(job: Job, file: JobFile, deps: DocumentDeps = {
     const wanted = plan.visionPages.map((page) => page.page);
     let record = deps.ocr ? await deps.ocr.read() : null;
     if (wanted.length) {
-      setStatus(job, file, "vision", `reading ${wanted.length} page image${wanted.length === 1 ? "" : "s"}`);
-      record = await runOcr({
-        apiKey: job.apiKeyOverride ?? apiKeys.openai(),
-        useGateway: config.useGateway,
-        model: config.quickModel,
-        path: file.path as string,
-        name: file.name,
-        pages: wanted,
-        existing: record,
-        signal,
-        onStage: (detail) => setStatus(job, file, "vision", detail),
-        ...(deps.ocr ? { onProgress: deps.ocr.write } : {}),
-      });
+      const transcribe = async (batch: readonly number[]): Promise<void> => {
+        setStatus(job, file, "vision", `reading ${batch.length} page image${batch.length === 1 ? "" : "s"}`);
+        record = await runOcr({
+          apiKey: job.apiKeyOverride ?? apiKeys.openai(),
+          useGateway: config.useGateway,
+          model: config.quickModel,
+          path: file.path as string,
+          name: file.name,
+          pages: batch,
+          existing: record,
+          signal,
+          onStage: (detail) => setStatus(job, file, "vision", detail),
+          ...(deps.ocr ? { onProgress: deps.ocr.write } : {}),
+        });
+      };
+
+      // A document with no text layer is the one case the text gate cannot settle. Read a single page
+      // first and judge the words it yields, so a scanned resume is refused before the allowance is
+      // spent. A page that yields no text leaves the document unjudged, which is exactly how it was
+      // treated before this check existed: the scan is kept and the review reads its images.
+      if (scope.tooThinToTell && !record?.pages.length) {
+        await transcribe(wanted.slice(0, 1));
+        const seen = recordsOf(record);
+        if (!judgeTranscription(seen)) {
+          file.coverage = pageCoverage([]);
+          failDocument(job, file, refusalReason(readScope(seen)));
+          return;
+        }
+        const rest = wanted.slice(1);
+        if (rest.length) await transcribe(rest);
+      } else {
+        await transcribe(wanted);
+      }
     }
 
     const transcripts = transcriptsOf(record);

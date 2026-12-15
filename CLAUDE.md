@@ -31,13 +31,31 @@ Development: `npm run dev:server` (tsx watch) beside `npm run dev:web` (Vite on 
 ## Pipeline
 
 ```
-upload ──► pdftotext -layout ──► quick pass (1 call per document) ──► card
-             (no OCR)             │
+upload ──► pdftotext -layout ──► scope gate ──► OCR (scans) ──► quick pass ──► card
+             (no OCR)                                │
                                   └─► packet review (1 call) ──► citation check ──► buyer PDF
 ```
 
 Documents run **strictly one at a time** (`pump()` in `server/jobs.ts`), so cards land in upload
 order. The packet review starts only once every file is `ready` or `error`.
+
+**Only association documents get in.** `server/scope.ts` reads the extracted text before any page is
+rendered or any model is called, and refuses a file that carries none of an association's own
+vocabulary — a resume, a listing sheet, a pest report. Either one distinctive term (association,
+declarant, CC&Rs, bylaws, declaration of restrictions) or two different kinds of shared vocabulary
+pass. Occurrences are not counted: a textbook uses "restrictions" three times in 500,000 words.
+A refusal is a normal `error` card with the reason, includedInReview false, and costs no model call.
+A scan has no text to judge, so one page is transcribed first and judged by the same rule, more
+leniently (`judgeTranscription`). Calibrated against the 24-document California corpus (2–7 signals
+each) and real non-HOA files (0 each); `server/scope.test.ts` re-checks both when the fixture folders
+exist.
+
+**Where the gate deliberately stops:** a scanned file with too little transcribed text to judge — a
+signature page, or a page a model transcribed in three lines — is kept, not refused. Refusing a real
+disclosure costs a buyer their packet; reading one irrelevant scan costs a cheap call. So a *scanned*
+resume can still get through when a single page yields under 200 characters (an image-only file cannot
+be refused by its text layer at all, since there is none). Files with a text layer are the common case
+and are refused reliably.
 
 **No OCR stage, and do not add one.** Tesseract was tried and rejected: too much CPU. A page
 under 200 non-space characters (`MIN_TEXT_CHARS`) is a candidate for image reading, and those
@@ -58,6 +76,7 @@ so the packet review still receives it and the card says `includedInReview`.
 | `server/jobs.ts` | queue, job store, packet review, export, retention sweep |
 | `server/config.ts` | every env value, read once after `.env`, plus `apiKeys`/`deepKey` |
 | `server/extract.ts` | `pdfinfo`, `pdftotext`, `pdftoppm`, `classify` |
+| `server/scope.ts` | `readScope`, `judge`, `judgeTranscription` — is this an association document? |
 | `server/quick.ts` | the quick pass, `PointScanner`, `normalizePoint` |
 | `server/deep.ts` | `runDeep`, `KeyScanner`, `citationStatus`, `verify` |
 | `server/snippet.ts` | word boxes, `locateQuote`, `lineRects`, `pageSvg` |
@@ -102,6 +121,12 @@ so the packet review still receives it and the card says `includedInReview`.
    the review stays `ready`, and `/deep/retry` re-renders without another model call.
 10. **`runs/` is the only persistence.** A restart loses the job map; `?job=<uuid>` replays a run
     that is still in memory. Files are swept after `HOAINTEL_RETENTION_HOURS`.
+11. **The scope gate is not a keyword blocklist, and must not become one.** It asks whether the text
+    speaks with an association's vocabulary, and it is deliberately permissive: a thin page, a scan
+    that yields no text, or a single governing term is kept, because refusing a real disclosure is
+    far worse than reading one irrelevant file. Do not add a "reject if it mentions a phone number"
+    style rule, and do not count occurrences instead of kinds — a 942-page textbook scored 3 hits on
+    one word and had to stay out.
 
 ## Models and providers
 

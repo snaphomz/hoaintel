@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { config, ROOT } from "./config.js";
 import { renderPagePng } from "./extract.js";
 import { postJson } from "./http.js";
-import type { Usage } from "./types.js";
+import type { ExtractedPage, Usage } from "./types.js";
 import { withRetry } from "./util.js";
 
 /** One page, read. */
@@ -59,6 +59,10 @@ export const failedOf = (record: OcrRecord | null | undefined): number[] =>
   (record?.failed ?? []).map(({ page }) => page);
 
 export const notAttemptedOf = (record: OcrRecord | null | undefined): number[] => record?.notAttempted ?? [];
+
+/** The transcribed pages as text, so a transcription can be judged like a native text layer. */
+export const recordsOf = (record: OcrRecord | null | undefined): ExtractedPage[] =>
+  (record?.pages ?? []).map(({ page, text }) => ({ page, text, chars: text.replace(/\s/g, "").length }));
 
 /** Read once per invocation; the prompt is the same for every page of every document. */
 let cached: string | null = null;

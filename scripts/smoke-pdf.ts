@@ -42,4 +42,5 @@ export const reserve =
   "Reserve fund balance is $240,000 against a fully funded target of $1,100,000. The most recent " +
   "reserve study recommends an annual contribution that the current budget does not fund in full, " +
   "which the board acknowledged in the minutes of the annual meeting and in the budget narrative " +
-  "circulated to all owners of record before the fiscal year began.";
+  "circulated to all owners of record before the fiscal year began. " +
+  "These restrictions bind every owner in the association and are enforced by the board of directors.";

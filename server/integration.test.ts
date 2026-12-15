@@ -14,7 +14,11 @@ import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
 function fixturePdf(): Buffer {
-  const lines = Array(8).fill("General information about the association.").map((line) => `(${line}) Tj 0 -16 Td`);
+  // Real governing language, not filler: the pipeline refuses a document whose text carries none of an
+  // association's vocabulary, so a fixture has to read like the document it stands in for.
+  const lines = Array(8)
+    .fill("This declaration of restrictions binds every owner in the association.")
+    .map((line) => `(${line}) Tj 0 -16 Td`);
   const contents = [
     `BT /F1 12 Tf 50 720 Td ${lines.join(" ")} ET`,
     "BT /F1 12 Tf 50 720 Td (Special assessment: $18,000 per unit.) Tj ET",

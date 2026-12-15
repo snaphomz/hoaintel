@@ -4,8 +4,7 @@ Return one JSON object. No markdown fences, no prose before or after.
 
 {
   "title": "Document title, at most 5 words",
-  "document_type": "ccrs|bylaws|operating_rules|budget|audit|reserve_study|insurance|minutes|litigation|collection|other",
-  "association": "Association name exactly as printed, or an empty string",
+  "document_type": "ccrs|bylaws|operating_rules|budget|audit|reserve_study|insurance|minutes|litigation|collection|other",  "association": "Association name exactly as printed, or an empty string",
   "period": "Fiscal year or period the document covers, or an empty string",
   "coverage": {
     "pages_read": 0,
@@ -45,5 +44,6 @@ Rules, in order of importance:
 7. next_step is a request or a check ("Ask for the reserve study and the current delinquency list"), never advice ("you should negotiate"), never a prediction.
 8. Describe. Do not diagnose condition, do not predict assessments, do not evaluate the board, do not say whether to buy, do not say a provision is illegal or unenforceable.
 9. If the document was only partly readable, say so in coverage.note and set is_red_flag false on any point whose evidence sits on a page you could not read.
+10. `document_type` is a claim about an association's own record. Use `other` only for an association document that fits none of the names above — a cover page, a repair list, an invoice, an errata sheet. A resume, a listing sheet, a home inspection, a pest report or a lease is not part of a disclosure packet: if the file you were given is plainly one of those, say so plainly in `coverage.note`, set `association` to an empty string, and describe it as that kind of file rather than as governing language.
 
 page_texts is required only when you are given page images instead of text. Return the text you actually read, in reading order, for each image you were given. Leave it as an empty list when the document arrived as text.

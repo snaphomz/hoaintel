@@ -4,6 +4,12 @@ Upload up to eight HOA disclosure PDFs. HOAIntel shows findings for each documen
 then produces a packet review, highlighted evidence, and a downloadable buyer
 report.
 
+Only homeowners association documents are accepted. A PDF that carries none of an
+association's wording — a resume, a listing sheet, a home or pest inspection — is
+refused with a reason on its card, before any model is called and at no cost. A
+scanned packet is read from its page images as before; when a scan yields too little
+text on its first page to judge, it is kept rather than risk losing a real disclosure.
+
 Use this guide to run the `deployment_making` branch on your machine. For the
 hosted Render and AWS setup, see the [deployment runbook](DEPLOYMENT.md).
 
